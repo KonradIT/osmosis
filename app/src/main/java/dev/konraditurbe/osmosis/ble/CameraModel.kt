@@ -77,7 +77,8 @@ data class CameraModel(
          * Offload keeps the camera defaults (9004 + poke, WPA2), which is what those builds listed with.
          *
          * On 1.5.1-action1 the list worked, but `0x02/0x0c` came back `0xe0` on every
-         * attempt and `:80` refused connections. Mimo switches this camera's work mode to TRANSCODE.
+         * attempt and `:80` refused connections. Mimo switches this camera's work mode to its
+         * TRANSCODE, wire value 7 ([dev.konraditurbe.osmosis.camera.WorkMode.ALBUM_PLAYBACK]).
          */
         private val OSMO_ACTION = CameraModel("Osmo Action", livestream = true, legacyAlbum = LegacyActionAlbum.ACTION_1)
 

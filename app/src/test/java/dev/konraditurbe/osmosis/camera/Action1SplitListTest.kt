@@ -5,27 +5,39 @@ import dev.konraditurbe.osmosis.duml.DjiCrc
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * A 16-file Action 1 list, issue #32. The camera declared `[16][1048]`, the first chunk carried 918
- * bytes (14 records) and the second, 130 bytes, never decoded, so the grid came up empty.
+ * Action 1 lists longer than one chunk, and lists whose header counts more files than they name
+ * (issue #32).
  *
- * Retail AC101 firmware sends both chunks back to back without waiting for an ACK. These tests pin the
- * three ways back from a lost chunk: rebuilding a frame split across two SW UDP envelopes, completing
- * the list with a resent chunk however it arrives, and, failing both, showing the records that came.
+ * Retail AC101 firmware writes the header `[files][files × 65 + 8]` with every burst frame counted
+ * (`DjiTransSrv_GetListInfo`), then names each burst once (`DjiTransSrv_FileSkipCheck`) and flags the
+ * last chunk final. A 16-file list arrived as one final 918-byte chunk of 14 records, a 3-frame burst
+ * among them; an exact-length decode rejected it and the grid came up empty. A 30-file list with six
+ * bursts arrived as 918 + 130 bytes, 16 records. Both were complete.
+ *
+ * The chunks go out back to back without waiting for an ACK, so the tests also pin the ways back from
+ * a chunk that really is lost: rebuilding a frame split across two SW UDP envelopes, completing the
+ * list with a resent chunk however it arrives, and, failing both, showing the records that came.
  */
 class Action1SplitListTest {
 
     private val session = 0xf7ed
 
-    /** The tester's first chunk: 14 whole records under a header that declares 16 and 1048 bytes. */
-    private val firstChunk = javaClass.classLoader!!.getResourceAsStream("manifests/action1_16_first_chunk.hex")!!
+    private fun fixture(name: String) = javaClass.classLoader!!.getResourceAsStream("manifests/$name")!!
         .readBytes().toString(Charsets.US_ASCII).trim().chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-    /** The two oldest records, made from two of the listed photos with the indices that come next. */
+    /** Matthew's list: 14 whole records under a header that declares 16 files and 1048 bytes. */
+    private val firstChunk = fixture("action1_16_first_chunk.hex")
+
+    /** qdt2k2's list, both chunks: 16 records under a header that declares 30 files and 1958 bytes. */
+    private val thirtyFiles = fixture("action1_30_bursts.hex")
+
+    /** Two synthetic older records, made from two of the listed photos with the indices that come next. */
     private val secondChunk = listOf(0x6401beL, 0x6401bdL).mapIndexed { n, index ->
         firstChunk.copyOfRange(8 + 65 * (n + 1), 8 + 65 * (n + 2)).also {
             ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putInt(8, index.toInt())
@@ -73,6 +85,50 @@ class Action1SplitListTest {
     )
 
     @Test
+    fun `the 16-file list was complete in its one final chunk, its burst named once`() {
+        val s = session()
+        val raw = chunk(0, firstChunk, final = true)
+        assertNull("the final chunk closes it", s.action1ListGap(raw, ctr = 1))
+        val files = s.collectStoresForTest(raw)
+        assertEquals(14, files.size)
+        assertEquals(0x6401cfL, files.first().fileIndex)
+        val sd = s.lastSlicesForTest()[0]!!
+        assertFalse("complete, not truncated", sd.incomplete)
+        assertEquals("every declared file is covered", 16, sd.records)
+        assertFalse("nothing older to fetch", s.storeHasOlderPage(files.size, cursorMoved = true, info = sd))
+    }
+
+    @Test
+    fun `thirty files with six bursts arrive as sixteen records in two chunks`() {
+        val s = session()
+        val raw = chunk(0, thirtyFiles.copyOf(918)) + chunk(1, thirtyFiles.copyOfRange(918, 1048), final = true)
+        assertNull(s.action1ListGap(raw, ctr = 1))
+        val files = s.collectStoresForTest(raw)
+        assertEquals(16, files.size)
+        assertEquals("DJI_0855, the 5-frame burst's listed frame", 0x640357L, files[1].fileIndex)
+        assertEquals("DJI_0827, the oldest", 0x64033bL, files.last().fileIndex)
+        val sd = s.lastSlicesForTest()[0]!!
+        assertEquals(30, sd.declared)
+        assertFalse(sd.incomplete)
+        assertFalse(s.storeHasOlderPage(files.size, cursorMoved = true, info = sd))
+    }
+
+    @Test
+    fun `the same list without its final chunk is held for a resend and reads as truncated`() {
+        val s = session()
+        val raw = chunk(0, thirtyFiles.copyOf(918))
+        assertEquals(1L, s.action1ListGap(raw, ctr = 1))
+        assertEquals(14, s.collectStoresForTest(raw).size)
+        assertTrue(s.lastSlicesForTest()[0]!!.incomplete)
+    }
+
+    @Test
+    fun `a hole before the final chunk is still a gap`() {
+        val raw = chunk(0, thirtyFiles.copyOf(918)) + chunk(2, ByteArray(65), final = true)
+        assertEquals(1L, session().action1ListGap(raw, ctr = 1))
+    }
+
+    @Test
     fun `whole datagrams lose a chunk split across envelopes, and the rebuilt blob keeps all sixteen files`() {
         val s = session()
         val raw = datagrams.reduce(ByteArray::plus)
@@ -97,7 +153,7 @@ class Action1SplitListTest {
     }
 
     @Test
-    fun `a list still short of its header shows the records that came and reads as truncated`() {
+    fun `a list that never closes shows the records that came and reads as truncated`() {
         val s = session()
         val files = s.collectStoresForTest(chunk0)
         assertEquals(14, files.size)

@@ -189,8 +189,12 @@ object DcfRecords {
      * DjiTransSrv_VideoMiscInfoGet writes tag 10, the segment sub-index and duration in ms.
      *
      * [allowShort] accepts a list that stops before the length its header declares and returns the
-     * whole records it holds. A missing chunk is a missing run of records, not a shifted one, because
-     * the camera packs whole records into each chunk. Every record that is present is still checked.
+     * whole records it holds. On an Action 1 that is the normal shape of a complete list with a burst
+     * in it: AC101 `DjiTransSrv_GetListInfo` writes `[files][files × 65 + 8]` counting each burst frame,
+     * and the list names the burst once. It is also what a list that lost its last chunk looks like;
+     * the caller tells the two apart by the transfer's final chunk. A missing chunk is a missing run of
+     * records, not a shifted one, because the camera packs whole records into each chunk. Every record
+     * that is present is still checked.
      */
     fun decodeAction1(blob: ByteArray, variableRecords: Boolean = false, allowShort: Boolean = false): List<DcfRecord> {
         if (blob.size < LIST_HEADER) return emptyList()

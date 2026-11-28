@@ -542,9 +542,20 @@ for f in media_files:
 
 #### Parsed — index-based (Osmo Action 1/2/3)
 
-The list begins with a little-endian record count and total byte length (including the 8-byte
-header). Each record has an 18-byte prefix. Action 1 captures have 47 extension bytes per record
-for a 65-byte stride. For an identified older Action, read the extension length on each record.
+The list begins with a little-endian count and total byte length (including the 8-byte header).
+Each record has an 18-byte prefix. Action 1 captures have 47 extension bytes per record for a
+65-byte stride. For an identified older Action, read the extension length on each record.
+
+On the Action 1 both header numbers count DCF files, not records. `DjiTransSrv_GetListInfo`
+(`0x472fa8`) takes the count from `DjiDCF_FileIdxToCntOffset`, capped at the requested count, and
+sets the length to count × 65 + 8. `DjiTransSrv_SendListFrag` then lists a burst once:
+`DjiTransSrv_FileSkipCheck` reads the group information and skips the burst's other frames. The
+listed record carries the frame count in tag 5 (`00 05 00` for five frames). A video's segments share
+one DCF number and count once. A complete list with a burst in it is therefore shorter than its
+header says. A tester's 30-file card with six bursts listed 16 records in 1048 of a declared
+1958 bytes, and the group counts add up to 30. Completeness comes from the transfer: the chunk
+flagged final closes it.
+[Tester log](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7243953481)
 
 | Offset within record | Type | Field |
 |---|---|---|
@@ -570,13 +581,19 @@ The transfer then starts a 1000 ms timer and sends a push (`4a 03`) on each expi
 before it closes with "Transfer no answer close". An ACK (`4a 02`) is matched to its transfer by the
 ID at +4. The camera reads a confirmed chunk count at +10, a pair count at +14 and (chunk, count)
 pairs from +15, queues the pairs, and `DjiTransSrv_DoResend` (`0x477c9c`) sends them again ("ReSend
-List seq"). A 16-file list from a tester's camera declared 1048 bytes, and only its first chunk
-arrived: 918 bytes, 14 records.
+List seq"). A chunk holds up to 14 records (918 bytes with the header).
 A frame split between two SW UDP envelopes is lost when whole datagrams are scanned: the second
-envelope's header lands inside the frame. Osmosis rebuilds such frames. If an Action 1 list is
-still short of its declared length after a quiet step, it sends that ACK with the first missing
-chunk, up to three times. As a last resort it shows the whole records that arrived.
+envelope's header lands inside the frame. Osmosis rebuilds such frames. If an Action 1 list has not
+closed after a quiet step and is short of its declared length, Osmosis sends that ACK with the first
+missing chunk, up to three times. As a last resort it shows the whole records that arrived.
+No tester list has needed a resend. A 16-file list that came as one final 918-byte chunk of 14
+records was first read as one that lost its second chunk. It was complete: a 3-frame burst made up
+the difference, and the exact-length decode that rejected it was the bug.
 [Tester log](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7239762220)
+
+A request for the files older than the oldest one gets `[0][0]` ("All File Sended"):
+`DjiTransSrv_GetListInfo` steps back from the cursor with `DjiDCF_FileIdxPreGet` and stops when the
+cursor is the card's first index.
 
 The DCF index identifies the album item independently of the download transport. Mimo 2.10.9
 selects indexed HTTP v1 for Action 2 and path-based HTTP v2 for Action 3. Osmosis retains physical
@@ -717,13 +734,25 @@ That capture corroborates the stream family. AC101's 12-byte header above comes 
 
 ##### Starting the selected clip
 
-Mimo's AC101 album requests work mode `TRANSCODE` (wire value 3). The tester's Action 1
-acknowledged `02/10 [03]` and reported mode 3 twice. Osmosis's HTTP check subsequently restored
-RECORD. When the user taps Play, read the current mode, enter TRANSCODE if needed, and confirm it
-via `02/11` or the `02/80` push before sending `02/7b`. The stock file-select handler checks
-the internal playback operating mode and returns `e4` if it is wrong (`0x44d218`). For example,
-the tester's DCF index `0x00640333` at time zero encodes as `33 03 64 00 00 00 00 00`.
-[Action 1 tester log](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7202572811)
+Mimo's AC101 album requests `CameraWorkMode.TRANSCODE`. In Mimo's enum that is **7**, the value
+DJI Fly calls `NEW_PLAYBACK`; Mimo's 3 is `MEDIA_DOWNLOAD`, which Fly calls `TRANSCODE`. The
+firmware agrees. `DjiMsgCameraWorkModeSet` (`0x44a9e0`) acknowledges 5 and 6 and ignores them,
+and looks the rest up in a table at `0x1a418a8`: 0, 1, 2 and 3 map to themselves, 7 to internal
+mode 4 and 8 to 1. Internal mode 4 is the transcoded-playback mode: the same handler checks the
+screen first (`DjiXcodePbModeBackLCDInUse`, "It's In Front LCD, can't switch to xcodepb", `e4`),
+moving the camera to its back screen for up to about two seconds before it gives up.
+`DjiEnterXcodePbOpMode` starts the playback task with `DjiXcodePb_Enter`. Wire 3 instead enters
+the file transcoder through `DjiEnterXcodeOpMode` and `DjiXcodeEnter`.
+
+When the user taps Play, read the current mode, enter mode 7 if needed, and confirm it via
+`02/11` or the `02/80` push before sending `02/7b`. The file-select handler (`0x44d1f4`) returns
+`e4` ("not in PLAYBACK mode!!! drop this msg") unless the Amba operating mode is 1, which both
+transcoder modes set. It then checks the camera state and calls `DjiXcodePb_FilePbStart`, which
+only queues the clip for the playback task and returns 0. In mode 3 the camera therefore
+accepts `02/7b` and nothing plays. On 1.5.1-action1.5, which entered mode 3, a tester's Action 1
+rejected none of four `02/7b` requests and sent no `02/82` push for the clip within 10 s.
+[Action 1 tester log](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7243953481)
+For example, the tester's DCF index `0x00640333` at time zero encodes as `33 03 64 00 00 00 00 00`.
 
 The AC101 `02/82` push has a 41-byte body. Executing `DjiPushPbParaSend` at `0x43ae20`
 with known playback values verified these offsets. The three u32 fields are little-endian.

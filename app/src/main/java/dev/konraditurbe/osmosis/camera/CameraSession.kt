@@ -277,7 +277,8 @@ class CameraSession(
      * quiet step apart, before the transfer is released. Retail AC101 firmware sends every list chunk
      * without waiting for an ACK, then keeps the transfer open for about six seconds (a one-second push
      * timer, five pushes) and resends the chunks an ACK lists as missing (`DjiTransSrv_DoResend`,
-     * "ReSend List seq"). A 16-file Action 1 list lost its second chunk and showed an empty grid.
+     * "ReSend List seq"). No tester list has needed it yet: the 16-file list once taken for one that
+     * lost a chunk was complete, and its header counted burst frames ([action1ListGap]).
      */
     internal class ListTransfer(
         val ctr: Int,
@@ -531,9 +532,10 @@ class CameraSession(
     private fun reconcileRejoinedMode(current: Int?) {
         val restore = inheritedWorkMode ?: return
         if (current == null) return
-        if (current == WorkMode.TRANSCODE) {
+        // 3 is what builds up to 1.5.1-action1.5 left behind; 7 is the album playback mode now.
+        if (current == WorkMode.TRANSCODE || current == WorkMode.ALBUM_PLAYBACK) {
             originalWorkMode = restore
-            httpWorkMode = WorkMode.TRANSCODE
+            httpWorkMode = current
         }
         inheritedWorkMode = null
     }
@@ -652,10 +654,9 @@ class CameraSession(
      * envelopes carries the second envelope's 20-byte header inside it, fails its checksum and is lost.
      * The drone's list lost chunks that way until [dev.konraditurbe.osmosis.drone.DroneSession] began
      * stripping the headers. Retail AC101 firmware sends a list's chunks back to back without waiting for
-     * an ACK (`DjiTransSrv_SendListFrag` raises event `0x10` and `MainProc` sends the next), so a 16-file
-     * Action 1 list went out as a 918-byte chunk and a 130-byte one; the second never decoded (issue #32).
-     * A split like this is the likeliest reason. Frames that fit inside one envelope are left to the
-     * datagram itself, so nothing is counted twice.
+     * an ACK (`DjiTransSrv_SendListFrag` raises event `0x10` and `MainProc` sends the next), so a list of
+     * more than 14 records spans chunks of up to 918 bytes. Frames that fit inside one envelope are left
+     * to the datagram itself, so nothing is counted twice.
      */
     private fun withSplitFrames(datagrams: List<ByteArray>, frames: AlbumFrames?): List<ByteArray> {
         if (frames == null || datagrams.isEmpty()) return datagrams
@@ -711,7 +712,7 @@ class CameraSession(
                 sendDuml(0x00, 0x26, listProceed(t.ctr), receiverType = 0x01, receiverId = 0)
             }
             ListTransfer.Action.RESEND -> if (gap != null) {
-                log("datalink: $name list stopped at ${bytes.size} of ${u32le(bytes, 4)} bytes — " +
+                log("datalink: $name list stopped at ${bytes.size} of up to ${u32le(bytes, 4)} bytes — " +
                     "asking the camera to resend chunk $gap (4A 02)")
                 sendDuml(0x00, 0x26, listResend(t.ctr, gap), receiverType = 0x01, receiverId = 0)
             }
@@ -1463,15 +1464,18 @@ class CameraSession(
             if (playback.closed || !keepAliveOn) return
             val previous = readWorkMode() ?: workModeReported ?: error("unknown camera work mode")
             if (playback.closed || !keepAliveOn) return
-            if (previous != WorkMode.TRANSCODE) {
+            if (previous != WorkMode.ALBUM_PLAYBACK) {
                 restore = previous
                 originalWorkMode = previous
-                httpWorkMode = WorkMode.TRANSCODE
-                val status = setWorkMode(WorkMode.TRANSCODE)
-                check(status == null || status == 0) { "TRANSCODE refused (status=$status)" }
-                check((readWorkMode() ?: workModeReported) == WorkMode.TRANSCODE) {
-                    "camera did not enter TRANSCODE"
+                httpWorkMode = WorkMode.ALBUM_PLAYBACK
+                val status = setWorkMode(WorkMode.ALBUM_PLAYBACK)
+                val name = WorkMode.name(WorkMode.ALBUM_PLAYBACK)
+                check(status == null || status == 0) {
+                    // e4 here is the camera's "It's In Front LCD, can't switch to xcodepb".
+                    "$name refused (status=0x%02x)".format(status)
                 }
+                val now = readWorkMode() ?: workModeReported
+                check(now == WorkMode.ALBUM_PLAYBACK) { "camera did not enter $name (reports ${WorkMode.name(now)})" }
             }
             if (playback.closed || !keepAliveOn) return
             log("datalink: Action 1 playback index=${playback.index}")
@@ -2067,11 +2071,18 @@ class CameraSession(
             val bytes = manifestBytes(raw, requestCtr = ctr)
             val files = bytes.takeIf { it.isNotEmpty() }?.let { decodeManifest(it, store) } ?: emptyList()
             val indexed = files.firstOrNull()?.isIndexed == true
+            // An Action 1 header counts files and each burst is listed once, so a finished answer
+            // covers every file it declares however few records it holds. See [action1ListGap].
+            val complete = indexed && action1ListComplete(raw, ctr)
+            if (complete && bytes.size >= 4 && files.size < u32le(bytes, 0))
+                log("datalink: Action 1 list${storeTag(store)} complete: ${files.size} record(s) for " +
+                    "${u32le(bytes, 0)} files (a burst is listed once)")
             val info = SliceInfo(
                 declared = if (bytes.size >= 4) u32le(bytes, 0).toInt() else -1,
                 records = when {
                     !indexed -> countMediaPaths(bytes)
-                    bytes.size >= 8 && u32le(bytes, 4) > bytes.size -> files.size  // a short Action 1 list
+                    complete -> u32le(bytes, 0).toInt()
+                    bytes.size >= 8 && u32le(bytes, 4) > bytes.size -> files.size  // an Action 1 list cut short
                     else -> u32le(bytes, 0).toInt()
                 },
                 endMarker = files.firstOrNull()?.isIndexed != true && hasEndMarker(bytes),
@@ -2240,21 +2251,32 @@ class CameraSession(
     }
 
     /**
-     * The first chunk an Action 1 list answer to [ctr] is missing, when the chunks from [from] on carry
-     * fewer bytes than its header declares (`[count][total]`, the total counting the header itself).
+     * The first chunk an Action 1 list answer to [ctr] is missing, from the chunks from [from] on.
      * Null when the answer is complete, has no first chunk yet, or the camera is not an Action 1.
+     *
+     * The chunk flagged final closes the answer: complete when every chunk before it is in. Until it
+     * arrives, a gap is known only while the chunks carry fewer bytes than the header's total, and that
+     * total is an upper bound. `DjiTransSrv_GetListInfo` writes `[files][files × 65 + 8]`, counting each
+     * burst frame as a file, and `DjiTransSrv_FileSkipCheck` then leaves the frames after a burst's
+     * listed one out. Issue #32: `[30][1958]` arrived complete as 1048 bytes, 16 records.
      */
     internal fun action1ListGap(raw: ByteArray, ctr: Int, from: Int = 0): Long? {
         if (legacyAlbum != LegacyActionAlbum.ACTION_1) return null
         val chunks = action1Chunks(raw, ctr, from)
         val (first, size) = chunks[0L] ?: return null
         if (size < 18) return null
-        val declared = u32le(raw, first + 14)
-        if (chunks.values.sumOf { (it.second - 10).toLong() } >= declared) return null
         var missing = 0L
         while (missing in chunks) missing++
+        val last = chunks.entries.firstOrNull { (raw[it.value.first + 3].toInt() and 0x10) != 0 }?.key
+        if (last != null) return missing.takeIf { it < last }
+        val declared = u32le(raw, first + 14)
+        if (chunks.values.sumOf { (it.second - 10).toLong() } >= declared) return null
         return missing
     }
+
+    /** An Action 1 answer to [ctr] whose final chunk and every chunk before it are in. */
+    private fun action1ListComplete(raw: ByteArray, ctr: Int): Boolean =
+        legacyAlbum == LegacyActionAlbum.ACTION_1 && answerState(raw, ctr) == Answer.DONE && action1ListGap(raw, ctr) == null
 
     /**
      * The control frames (everything but data) the camera sent under request [ctr], as distinct
@@ -2420,16 +2442,12 @@ class CameraSession(
         // self-describing ([u32 count][u32 totalBytes] where totalBytes covers itself), so this can be
         // tried first without risking a CompositePack manifest being misread as one.
         // Where a newer Action supplies a physical path, keep the name and mount from its manifest.
-        var dcf = if (legacyAlbum != null && countMediaPaths(bytes) > 0) emptyList()
-            else DcfRecords.decodeAction1(bytes, variableRecords = legacyAlbum != null)
-        // Last resort, after the resend requests: an Action 1 list still short of its header shows the
-        // whole records that did arrive, newest first, instead of an empty grid. [collectStores] reports
-        // the slice as truncated.
-        if (dcf.isEmpty() && legacyAlbum == LegacyActionAlbum.ACTION_1 && countMediaPaths(bytes) == 0) {
-            dcf = DcfRecords.decodeAction1(bytes, variableRecords = true, allowShort = true)
-            if (dcf.isNotEmpty()) log("datalink: Action 1 list${storeTag(store)} is short: ${bytes.size} of " +
-                "${u32le(bytes, 4)} bytes — showing the ${dcf.size} whole record(s) that arrived")
-        }
+        // An Action 1 header's length counts every burst frame, so a complete list with a burst in it
+        // is shorter than it says (issue #32: an exact-length decode left the grid empty). Whether the
+        // list is complete is the transfer's to say; [collectStores] reads it from the final chunk.
+        val dcf = if (legacyAlbum != null && countMediaPaths(bytes) > 0) emptyList()
+            else DcfRecords.decodeAction1(bytes, variableRecords = legacyAlbum != null,
+                allowShort = legacyAlbum == LegacyActionAlbum.ACTION_1)
         if (dcf.isNotEmpty()) {
             log("datalink: decoded ${dcf.size} DCF index records${storeTag(store)} (older Osmo Action generation)")
             if (probeTransfers && (legacyAlbum == null || httpViaWorkMode)) probeTransferKinds(dcf.first().fileIndex)

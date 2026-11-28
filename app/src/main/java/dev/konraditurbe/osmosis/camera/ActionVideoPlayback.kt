@@ -34,6 +34,14 @@ internal class ActionVideoPlayback(val index: Long, private val sink: AlbumVideo
         var lastPicture = commandAt
         var lastPacket = commandAt
         var collecting = false
+        // What the camera did, for the log when nothing plays: 1.5.1-action1.5 timed out with no clue
+        // whether `02/7b` was refused, accepted, or answered with state pushes for another clip.
+        var startAck: Int? = null
+        var statePushes = 0
+        var lastState: String? = null
+        var videoPackets = 0
+        fun evidence() = "02/7b ack=${startAck?.let { "%02x".format(it) } ?: "none"}, " +
+            "02/82 pushes=$statePushes${lastState?.let { " (last $it)" } ?: ""}, video packets=$videoPackets"
         val preroll = ArrayDeque<ByteArray>()
         var prerollBytes = 0
         fun discardPreroll() {
@@ -90,9 +98,14 @@ internal class ActionVideoPlayback(val index: Long, private val sink: AlbumVideo
                     if (DumlTransport.u16(packet, at + 2) != session) return@forEachEnvelope
                     lastPacket = time
                     when (packet[at + 6].toInt()) {
-                        2 -> stream.accept(packet, at, length, time)
+                        2 -> { videoPackets++; stream.accept(packet, at, length, time) }
                         5 -> for ((set, cmd, body) in DumlTransport.scanFrames(packet.copyOfRange(at + 8, at + length))) {
                             if (set != 2) continue
+                            if (cmd == 0x7b && body.isNotEmpty()) startAck = body[0].toInt() and 0xFF
+                            if (cmd == 0x82 && body.size >= 17) {
+                                statePushes++
+                                lastState = "state ${body[0]} index 0x%08x".format(u32(body, 4))
+                            }
                             if ((cmd == 0x7b || cmd == 0x7a) && body.isNotEmpty()) {
                                 check(body[0].toInt() == 0) {
                                     "camera rejected 02/%02x (status %02x)".format(cmd, body[0])
@@ -142,8 +155,9 @@ internal class ActionVideoPlayback(val index: Long, private val sink: AlbumVideo
                 if (pendingControl != null && time - commandAt > 5000) error("playback control timed out")
                 if ((playing && time - lastStatus > 10000) || time - lastPacket > 10000 ||
                     (!matched && time - commandAt > 10000))
-                    error("camera playback status timed out")
-                if (matched && playing && time - lastPicture > 10000) error("camera video stream timed out")
+                    error("camera playback status timed out (${evidence()})")
+                if (matched && playing && time - lastPicture > 10000)
+                    error("camera video stream timed out (${evidence()})")
             }
             if (!closed && !ended && !connected()) error("camera disconnected")
         } finally {

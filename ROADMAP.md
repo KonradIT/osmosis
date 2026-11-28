@@ -42,7 +42,7 @@ Wi-Fi manager can stop the access point after 60 seconds without a refresh.
 
 On Action 2 and 3, Osmosis checks listed originals over HTTP and validates their media signatures.
 Action 1 skips that check. Port 80 refused every connection in every tester session, in RECORD and
-after 30 seconds in TRANSCODE, and the check cost about 32 seconds per connect. Selecting a listed
+after 30 seconds in work mode 3 (Fly's TRANSCODE), and the check cost about 32 seconds per connect. Selecting a listed
 original and tapping Download starts a datalink transfer. Tapping Play on a video poster starts the
 camera’s transcoded preview over the same session. Trimming still requires HTTP.
 
