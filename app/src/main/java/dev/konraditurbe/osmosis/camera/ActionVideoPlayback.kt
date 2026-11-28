@@ -40,8 +40,10 @@ internal class ActionVideoPlayback(val index: Long, private val sink: AlbumVideo
         var statePushes = 0
         var lastState: String? = null
         var videoPackets = 0
+        val playbackTypes = sortedSetOf<Int>()
         fun evidence() = "02/7b ack=${startAck?.let { "%02x".format(it) } ?: "none"}, " +
-            "02/82 pushes=$statePushes${lastState?.let { " (last $it)" } ?: ""}, video packets=$videoPackets"
+            "02/82 pushes=$statePushes${lastState?.let { " (last $it)" } ?: ""}, video packets=$videoPackets" +
+            if (playbackTypes.isEmpty()) "" else ", playback messages in type ${playbackTypes.joinToString("+")}"
         val preroll = ArrayDeque<ByteArray>()
         var prerollBytes = 0
         fun discardPreroll() {
@@ -95,59 +97,69 @@ internal class ActionVideoPlayback(val index: Long, private val sink: AlbumVideo
                 val packets = receive()
                 val time = now()
                 for (packet in packets) DumlTransport.forEachEnvelope(packet) { at, length ->
-                    if (DumlTransport.u16(packet, at + 2) != session) return@forEachEnvelope
                     lastPacket = time
-                    when (packet[at + 6].toInt()) {
-                        2 -> { videoPackets++; stream.accept(packet, at, length, time) }
-                        5 -> for ((set, cmd, body) in DumlTransport.scanFrames(packet.copyOfRange(at + 8, at + length))) {
-                            if (set != 2) continue
-                            if (cmd == 0x7b && body.isNotEmpty()) startAck = body[0].toInt() and 0xFF
-                            if (cmd == 0x82 && body.size >= 17) {
-                                statePushes++
-                                lastState = "state ${body[0]} index 0x%08x".format(u32(body, 4))
-                            }
-                            if ((cmd == 0x7b || cmd == 0x7a) && body.isNotEmpty()) {
-                                check(body[0].toInt() == 0) {
-                                    "camera rejected 02/%02x (status %02x)".format(cmd, body[0])
-                                }
-                                if (cmd == 0x7b || pendingControl == 4) collecting = true
-                            }
-                            if (cmd != 0x82 || body.size < 17) continue
-                            if (u32(body, 4) != index) {
-                                if (!matched) {
-                                    collecting = false
-                                    discardPreroll()
-                                    stream.discardPartialRecord()
-                                }
-                                continue
-                            }
-                            lastStatus = time
-                            val state = body[0].toInt()
-                            val position = u32(body, 13)
-                            if (position == 0xffff_ffffL || state == 8) {
-                                if (!matched) collecting = true
-                                continue
-                            }
-                            if (state == 7) {
-                                if (matched && seekTarget == null) ended = true
-                                continue
-                            }
-                            if (state != 2 && state != 3) continue
-                            matched = true
-                            val wasPlaying = playing
-                            playing = state == 2
-                            if (!wasPlaying && playing) lastPicture = time
-                            val target = seekTarget
-                            if (target != null && abs(position - target) > 1500) continue
-                            if (target != null) lastPicture = time
-                            seekTarget = null
-                            collecting = true
-                            while (preroll.isNotEmpty()) sink.video(preroll.removeFirst())
-                            prerollBytes = 0
-                            if (pendingControl == 4 || (pendingControl == 1 && playing) ||
-                                (pendingControl == 5 && !playing)) pendingControl = null
-                            sink.position(playing, position.toIntBounded(), u32(body, 9).toIntBounded())
+                    val type = packet[at + 6].toInt()
+                    if (type == 2) {
+                        if (DumlTransport.u16(packet, at + 2) == session) {
+                            videoPackets++
+                            stream.accept(packet, at, length, time)
                         }
+                        return@forEachEnvelope
+                    }
+                    // The camera answers and pushes outside type 5, which only carries the app's commands.
+                    // In Mimo's Pocket 3 playback capture every reply is type 3 and every 02/80 and
+                    // 02/82 push type 1. Reading only type 5, 1.5.1-action1.6 timed out with an Action 1
+                    // showing "Playback in progress" after 8,271 video packets. The session is not checked:
+                    // an Action 1 push envelope has never been captured, and each frame is checksummed.
+                    for ((set, cmd, body) in DumlTransport.scanFrames(packet.copyOfRange(at + 8, at + length))) {
+                        if (set != 2) continue
+                        if (cmd == 0x7b || cmd == 0x7a || cmd == 0x82) playbackTypes.add(type)
+                        if (cmd == 0x7b && body.isNotEmpty()) startAck = body[0].toInt() and 0xFF
+                        if (cmd == 0x82 && body.size >= 17) {
+                            statePushes++
+                            lastState = "state ${body[0]} index 0x%08x".format(u32(body, 4))
+                        }
+                        if ((cmd == 0x7b || cmd == 0x7a) && body.isNotEmpty()) {
+                            check(body[0].toInt() == 0) {
+                                "camera rejected 02/%02x (status %02x)".format(cmd, body[0])
+                            }
+                            if (cmd == 0x7b || pendingControl == 4) collecting = true
+                        }
+                        if (cmd != 0x82 || body.size < 17) continue
+                        if (u32(body, 4) != index) {
+                            if (!matched) {
+                                collecting = false
+                                discardPreroll()
+                                stream.discardPartialRecord()
+                            }
+                            continue
+                        }
+                        lastStatus = time
+                        val state = body[0].toInt()
+                        val position = u32(body, 13)
+                        if (position == 0xffff_ffffL || state == 8) {
+                            if (!matched) collecting = true
+                            continue
+                        }
+                        if (state == 7) {
+                            if (matched && seekTarget == null) ended = true
+                            continue
+                        }
+                        if (state != 2 && state != 3) continue
+                        matched = true
+                        val wasPlaying = playing
+                        playing = state == 2
+                        if (!wasPlaying && playing) lastPicture = time
+                        val target = seekTarget
+                        if (target != null && abs(position - target) > 1500) continue
+                        if (target != null) lastPicture = time
+                        seekTarget = null
+                        collecting = true
+                        while (preroll.isNotEmpty()) sink.video(preroll.removeFirst())
+                        prerollBytes = 0
+                        if (pendingControl == 4 || (pendingControl == 1 && playing) ||
+                            (pendingControl == 5 && !playing)) pendingControl = null
+                        sink.position(playing, position.toIntBounded(), u32(body, 9).toIntBounded())
                     }
                 }
                 stream.expireGap(time)
@@ -169,7 +181,7 @@ internal class ActionVideoPlayback(val index: Long, private val sink: AlbumVideo
                 val packets = receive()
                 var stopped = false
                 for (packet in packets) DumlTransport.forEachEnvelope(packet) { at, length ->
-                    if (packet[at + 6].toInt() == 5 && DumlTransport.u16(packet, at + 2) == session) {
+                    if (packet[at + 6].toInt() != 2) {
                         val frames = DumlTransport.scanFrames(packet.copyOfRange(at + 8, at + length))
                         stopped = stopped || frames.any { (set, cmd, body) ->
                             set == 2 && ((cmd == 0x7a && body.firstOrNull() == 0.toByte()) ||

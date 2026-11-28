@@ -13,9 +13,12 @@ class ActionVideoPlaybackTest {
     private fun envelope(type: Int, seq: Int, payload: ByteArray): ByteArray =
         DumlTransport.udpHeader(type, payload.size + 12, session, seq) + ByteArray(12) + payload
 
-    private fun message(cmd: Int, body: ByteArray): ByteArray {
+    // Where the camera sends what, as in Mimo's Pocket 3 playback capture: replies in type 3, pushes in
+    // type 1. Type 5 carries only the app's commands. These helpers used type 5, the shape the
+    // 1.5.1-action1.6 loop expected, and no camera sends that.
+    private fun message(cmd: Int, body: ByteArray, type: Int = 3): ByteArray {
         val msg = DjiMessage(0x0201, 12, (cmd shl 16) or 0x02c0, body)
-        return envelope(5, 0, msg.encode())
+        return envelope(type, 0, msg.encode())
     }
 
     private fun state(value: Int, position: Int, file: Int = index): ByteArray {
@@ -24,7 +27,7 @@ class ActionVideoPlaybackTest {
         DumlTransport.le32(file).copyInto(body, 4)
         DumlTransport.le32(20000).copyInto(body, 9)
         DumlTransport.le32(position).copyInto(body, 13)
-        return message(0x82, body)
+        return message(0x82, body, type = 1)
     }
 
     private fun record(seq: Int, value: Byte, kind: Byte = 0x11): ByteArray {

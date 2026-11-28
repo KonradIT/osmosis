@@ -709,7 +709,7 @@ Mimo's ARM64 `libdjisdk_jni.so` and the AC101 RTOS agree on the control messages
 |---|---|---|
 | `02/7b` select and start | `TranscodePlaybackHandler::InternalPlay` at `0x1417b58` writes the file index and start time in milliseconds as two little-endian u32s | `DjiMsgXcodePbFileSel` reads both words at `0x44d2e4` and calls `DjiXcodePb_FilePbStart` |
 | `02/7a` control | `SendControlPack` at `0x1417340` writes a u8 operation and a little-endian u32 argument. The state machine sends 0 to stop, 1 to resume, 4 to seek in milliseconds, and 5 to pause | `DjiMsgXcodePbControl` reads the same fields at `0x44d478`. Its operation map at `0x120ed3c` contains those four values |
-| `02/82` state push | `TranscodePlaybackHandler::Initialize` registers the playback state observer | `DjiXcodePb_Start` sends `DjiPushPbParaSend` as playback starts |
+| `02/82` state push | `TranscodePlaybackHandler::Initialize` registers the playback state observer | `DjiXcodePb_Start` sends `DjiPushPbParaSend` as playback starts, and the camera push table repeats it while the clip plays |
 
 On AC101, `DjiXcodePb_Start` at `0x3b77e0` resolves the DCF file, opens it with
 `AmbaMoviePlayback` and starts `DjiStream`.
@@ -754,6 +754,16 @@ rejected none of four `02/7b` requests and sent no `02/82` push for the clip wit
 [Action 1 tester log](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7243953481)
 For example, the tester's DCF index `0x00640333` at time zero encodes as `33 03 64 00 00 00 00 00`.
 
+1.5.1-action1.6 entered mode 7. The tester's Action 1 showed "Playback in progress" and sent
+8,271, 4,137 and 1,526 type-2 video packets in three 10 s attempts. Osmosis still logged no `02/7b`
+reply and no `02/82` push, because its playback loop read camera messages only from type-5
+envelopes, which carry the app's commands. The camera answers and pushes in other types. In Mimo's Pocket 3
+playback capture (`mimo_op3_playback_2026-08-17.pcap`) every reply is in type 3, for example
+2,847 `02/8e` and 1,042 `02/a0` replies, and every push is in type 1: 2,090 `02/80` and
+847 `02/82`. The loop now reads DUML from every envelope type except video, without a session
+check, because no Action 1 push envelope has been captured.
+[Action 1 tester log](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7246186757)
+
 The AC101 `02/82` push has a 41-byte body. Executing `DjiPushPbParaSend` at `0x43ae20`
 with known playback values verified these offsets. The three u32 fields are little-endian.
 
@@ -763,6 +773,17 @@ with known playback values verified these offsets. The three u32 fields are litt
 | 4–7 | Current DCF index |
 | 9–12 | Movie duration in milliseconds |
 | 13–16 | Current playback position in milliseconds. Mimo also treats `ffffffff` as loading in states 2 and 7. |
+
+The firmware repeats the push from the camera push table at `0x1b5b5e8`, the table that also
+sends the `02/80` camera status. Its enabled entry 6 pairs `DjiPushPbParaEntry` (`0x4384d8`) with
+`DjiPushPbParaSend` for receiver type 2, the app. The entry fires every 10 ticks of the DJI timer,
+or every 200 when message flag 4 is clear. `DjiTimerStart` programs that timer with a period of
+10,000, which reads as 10 ms, so the push comes every 100 ms or every 2 s. That fits the tester's
+log, where the `02/80` push reported each work-mode change within about a second.
+`DjiPushPbParaSend` sends nothing unless `DjiXcodePb_ModeCheck` finds DJI op mode 6.
+`DjiEnterXcodePbOpMode` sets that mode once `DjiXcodePb_Enter` succeeds. `DjiXcodePb_Start` and
+`DjiXcodePb_SetPosition` also push once, but before `AmbaMoviePlayback_Start` and before the state
+becomes 2, so that first push may not report playing yet.
 
 Use the selected index and this push to update the play button and scrubber. For split recordings,
 `02/7b` carries only the index and start time. The firmware opens the DCF subfiles and calls
