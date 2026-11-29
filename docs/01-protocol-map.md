@@ -37,6 +37,12 @@ model byte to the Action 5 Pro profile, so a DJI-branded Action 5 would behave i
   dropped — a known footgun.)
 - **Arm pairing** by writing `[0x01, 0x00]` to `fff4`.
 - **Notifications** arrive on `fff4` (and `fff5`). On the Pocket 3 *all* notifications land on `fff4`.
+- **The Osmo Action 1 notifies in 20-byte pieces** even after agreeing to MTU 517. Its first
+  notification after pairing was the head of a 53-byte frame (`55 35 04 …`), and about eight
+  unparseable pieces a second followed (#32). Reassemble before parsing
+  ([DumlReassembler](../app/src/main/java/dev/konraditurbe/osmosis/stream/DumlReassembler.kt)): the
+  offload path does it for the Action 1 and the RTMP streamer for every camera. Until 1.5.1-action1.8
+  nothing the Action 1 sent over BLE was read except the short pairing replies.
 - BLE is the **control** channel only — it wakes the camera, pairs, hands out WiFi creds, and turns the
   AP on. Bulk data (media list, thumbnails, files) never goes over BLE.
 - **Idle drop:** the camera tears the BLE link (`status=19`) ~5–6 s after pairing if the app idles —
@@ -113,6 +119,11 @@ App-level pairing replaces OS Bluetooth bonding — there is no numeric BT pairi
 - The first-time `00 02` flow is confirmed on a factory-reset Xtra / Action 5 Pro. The already-paired
   `00 01` fast path is confirmed on both units. The handler must treat the `07/46` **request** as the
   completion signal — the `07/45 = 00 01` fast path alone only covers the already-paired case.
+- **Osmo Action 1 approves by itself.** In #32 every session started in a fresh app process got
+  `00 02`, and `07/46` followed 1.0–3.7 s later (twelve times; 6.1 s once) while the tester saw nothing
+  on the camera to approve. Later connects in the same process got `00 01`. Osmosis holds its
+  approve-on-camera dialog back 7 s for this camera. On older builds a reconnect soon after a session
+  sometimes got `00 02` and no `07/46` at all, and the next connect a little later got `00 01`.
 
 ---
 
@@ -200,6 +211,10 @@ happened within a second of each other. Worth one probe on the next factory-fres
   `NetworkCallback`. On `onAvailable(network)` call **`bindProcessToNetwork(network)`** so our HTTP/UDP
   sockets use the internet-less AP instead of falling back to cellular.
 - `setWpa2Passphrase` for Nano/Xtra; try `setWpa3Passphrase` first for the 360.
+- **Osmo Action 1 AP startup.** After the `0x53/0x10` wake its AP took 34.6 s on a reconnect 8 s after
+  the previous session, and about 50 s once. Android fails a join to an AP that is not up yet in
+  6–11 s and reports it exactly like a wrong password (`onUnavailable`). Osmosis re-joins silently with
+  the same password for 60 s from the first attempt before asking (#32).
 - **Keepalive:** the AP drops ~10 s idle. Hold it with an active HTTP download, a UDP datalink
   handshake ping every ~2 s, or a TCP-7001 heartbeat (Nano).
 

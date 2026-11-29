@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
 import dev.konraditurbe.osmosis.duml.DjiMessage
+import dev.konraditurbe.osmosis.stream.DumlReassembler
 import java.util.ArrayDeque
 import java.util.UUID
 
@@ -29,6 +30,10 @@ class GattClient(
     // Media path arms pairing by writing [01 00] to fff4 before onReady. The R-SDK flow doesn't
     // (it drives its own 0x00/0x19 handshake), so it connects with armPairing = false.
     private val armPairing: Boolean = true,
+    // Stitch frames that span notifications before handing them on. An Osmo Action 1 notifies in
+    // 20-byte pieces whatever MTU it agreed to (517 in #32): its first notification after pairing
+    // began `55 35 04`, a 53-byte frame, and about eight unparseable notifications a second followed.
+    private val reassemble: Boolean = false,
 ) {
     interface Listener {
         fun onLog(s: String)
@@ -193,13 +198,24 @@ class GattClient(
         }
     }
 
+    // One per characteristic, touched only from this connection's GATT callbacks.
+    private val partial = HashMap<UUID, DumlReassembler>()
+
     private fun dispatch(sourceChar: UUID, value: ByteArray) {
         val parsed = try {
             DjiMessage.fromBytes(value)
         } catch (_: Exception) {
             null
         }
-        listener.onNotification(sourceChar, value, parsed)
+        if (parsed != null || !reassemble) {
+            listener.onNotification(sourceChar, value, parsed)
+            return
+        }
+        val stitcher = partial.getOrPut(sourceChar) { DumlReassembler() }
+        val frames = stitcher.feed(value)
+        for (frame in frames) listener.onNotification(sourceChar, frame.encode(), frame)
+        // Neither a frame nor the start of one: hand it on raw, as before.
+        if (frames.isEmpty() && !stitcher.holding) listener.onNotification(sourceChar, value, null)
     }
 
     private fun short(u: UUID) = u.toString().substring(4, 8)

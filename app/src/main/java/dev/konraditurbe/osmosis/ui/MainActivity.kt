@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.widget.EditText
 import androidx.recyclerview.widget.GridLayoutManager
@@ -127,6 +128,8 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
     private var cameraUnreachable = false
     private var wifiRejoins = 0
     private var resumeDownloadOnRejoin = false
+    /** When this connect's first Wi-Fi join went out (elapsedRealtime), 0 before. */
+    private var wifiJoinSince = 0L
 
     /**
      * Generation stamp for the datalink worker, bumped on every start and every teardown.
@@ -789,6 +792,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         // A stale datalinkStarted would make the next session's first join look like a rejoin and skip
         // startDatalink entirely, leaving the camera connected with no grid.
         wifiUp = false; datalinkStarted = false; wifiRejoins = 0; resumeDownloadOnRejoin = false
+        wifiJoinSince = 0L
         // close() above cancels the gatt callback, so onDisconnected won't fire to reset these — do it
         // here, or the next camera's pairing/REQ replies get mis-deduped against the last camera's state.
         lastPairStatus = -99; credsRequested = false; activateState = -1; reqSeen.clear()
@@ -1061,13 +1065,21 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         wpa3FallbackDone = false
         connecting = true
         setConnectProgress(3) // tap → connecting
-        logLine("OFFLOAD [$currentBrand] $offloadSsid (${device.address})")
+        // Whether this camera is remembered, and with a password. Every #32 session started in a fresh
+        // app process asked for the Action 1's password again, which only forgetting the camera,
+        // clearing app data or uninstalling should cause.
+        val saved = savedCameras.all().any { it.mac.equals(device.address, ignoreCase = true) }
+        logLine("OFFLOAD [$currentBrand] $offloadSsid (${device.address}) — saved camera: " +
+            "${if (saved) "yes" else "no"}, saved Wi-Fi password: ${if (offloadPass.isNotEmpty()) "yes" else "no"}")
         // No wake broadcast here: an HCI snoop of Mimo waking a sleeping Nano showed it never
         // advertises. The sleeping camera keeps advertising ADV_IND itself, and Mimo simply connects
         // and drives it with DUML (0x00/0x2b -> pair -> 0x53/0x10). That's the sequence we follow in
         // onReady/onPaired. (DJI also documents a 'WKP' wake *broadcast*; an HCI snoop proved Mimo
         // never advertises, so it isn't used here — see MEDIA_PROTOCOL.md § "Waking a sleeping camera".)
-        val gc = GattClient(this, this)
+        // Only the Action 1 is known to split frames across notifications; the RTMP streamer
+        // reassembles for every camera with the same DumlReassembler.
+        val gc = GattClient(this, this,
+            reassemble = currentModel.legacyAlbum == CameraModel.LegacyActionAlbum.ACTION_1)
         gattClient = gc
         gc.connect(device)
     }
@@ -1202,7 +1214,13 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         }
     }
 
+    /** Posted, maybe delayed, on `07/45 = 00 02`; does nothing once pairing finished or the connect went away. */
+    private val pairingApprovalPrompt = Runnable {
+        if (offloadMode && !credsRequested && lastPairStatus == 0x02) showPairingApproval()
+    }
+
     private fun dismissPairingApproval() {
+        main.removeCallbacks(pairingApprovalPrompt)
         powerBlink?.cancel(); powerBlink = null
         pairingAlert?.dismiss(); pairingAlert = null
     }
@@ -1333,6 +1351,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
 
     private fun startWifiFlow(ssid: String, pass: String) {
         apJoiner?.release() // release any prior request so only one WiFi specifier is pending
+        if (wifiJoinSince == 0L) wifiJoinSince = SystemClock.elapsedRealtime()
         setConnectProgress(35) // requesting the WiFi join
         logLine("WiFi flow: ssid=\"$ssid\" passLen=${pass.length}")
         datalinkStarted = false; wifiRejoins = 0; resumeDownloadOnRejoin = false
@@ -1552,6 +1571,21 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             startWifiFlow(offloadSsid, offloadPass)
             return
         }
+        // An Action 1 can take most of a minute to raise its AP after the BLE wake, and Android gives up
+        // on one that is not up yet within 6-11 s. On a quick reconnect in #32 two joins failed like that
+        // and the tester's second "Try again" connected 27 s after the first join; on 1.5.1-action1.4
+        // three failed and the fourth connected 35 s after the first. Keep joining with the same
+        // password before asking.
+        val waited = SystemClock.elapsedRealtime() - wifiJoinSince
+        if (currentModel.legacyAlbum == CameraModel.LegacyActionAlbum.ACTION_1 && offloadPass.isNotEmpty() &&
+            !datalinkStarted && waited < ACTION1_AP_STARTUP_MS) {
+            logLine("WiFi: the camera's Wi-Fi can take up to a minute to start (${waited / 1000} s so far) — joining again")
+            val failed = apJoiner
+            main.postDelayed({
+                if (offloadMode && apJoiner === failed && !isFinishing) startWifiFlow(offloadSsid, offloadPass)
+            }, 2000)
+            return
+        }
         setConnectProgress(0)
         val addr = currentAddress ?: return
         if (savedPassFor(addr).isEmpty()) return
@@ -1570,12 +1604,14 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             .setMessage(message)
             .setPositiveButton(R.string.try_again) { _, _ ->
                 logLine("Retrying Wi-Fi join with the same password…")
+                wifiJoinSince = 0L
                 startWifiFlow(offloadSsid, offloadPass)
             }
             .setNeutralButton(R.string.reenter_password) { _, _ ->
                 promptPasswordFor(addr) {
                     offloadPass = savedPassFor(addr)
                     logLine("Retrying Wi-Fi join with the updated password…")
+                    wifiJoinSince = 0L
                     startWifiFlow(offloadSsid, offloadPass)
                 }
             }
@@ -2339,7 +2375,12 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                             else -> "status=0x%02x".format(status)
                         }
                         logLine("PAIRING <- 0x07/45 $meaning  [${p.toHex()}]")
-                        if (status == 0x02) main.post { showPairingApproval() }
+                        // An Osmo Action 1 answers 00 02 on its first connect after power-on and then
+                        // approves by itself, with nothing on its screen: 07/46 followed in 1.0-3.7 s
+                        // twelve times in the #32 logs (6.1 s once), and the tester saw our "approve on
+                        // the camera" dialog with nothing on the camera to approve. Give it that long first.
+                        if (status == 0x02) main.postDelayed(pairingApprovalPrompt,
+                            if (currentModel.legacyAlbum == CameraModel.LegacyActionAlbum.ACTION_1) 7000L else 0L)
                     }
                     // onPaired() is load-bearing and idempotent (guarded by credsRequested) — call it on
                     // EVERY already-paired reply, not only when the status *changes*. Gating it on the
@@ -2491,6 +2532,9 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         /** Total AP rejoins allowed per offload session — a cap, deliberately not reset on success,
          *  so a flapping AP ends in a clear "tap Offload" rather than an endless reconnect loop. */
         private const val MAX_WIFI_REJOINS = 3
+        /** How long after an Osmo Action 1's first join attempt a failed join is retried silently. In #32
+         *  its AP came up 34.6 s after the BLE wake on a quick reconnect, and about 50 s after it once. */
+        private const val ACTION1_AP_STARTUP_MS = 60_000L
         /** Used space that makes an empty media list worth questioning rather than reporting.
          *  Comfortably above the few hundred MB of thumbnails, logs and settings a camera keeps
          *  on a card it considers empty. */
