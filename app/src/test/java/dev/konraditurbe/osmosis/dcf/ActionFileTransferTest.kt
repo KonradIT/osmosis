@@ -156,12 +156,24 @@ class ActionFileTransferTest {
     }
 
     /** Deliver [packets] once, then silence, with short timeouts so a stall ends the run quickly. */
-    private fun ActionFileTransfer.runOnce(packets: List<ByteArray>): Boolean {
+    private fun ActionFileTransfer.runOnce(packets: List<ByteArray>, afterRelease: List<ByteArray> = emptyList(),
+                                           later: List<ByteArray> = emptyList(),
+                                           log: (String) -> Unit = {}): Boolean {
         startTimeoutNs = 50_000_000L
         stallTimeoutNs = 50_000_000L
-        var delivered = false
-        return run(session, { sent.add(it) }, receive = { if (delivered) emptyList() else { delivered = true; packets } },
-            ackWindow = {}, connected = { true }, log = {})
+        settleQuietNs = 30_000_000L
+        var receives = 0
+        var lateSent = false
+        var releaseSeen = false
+        return run(session, { sent.add(it); if (it[1] == 0x24.toByte()) releaseSeen = true },
+            receive = {
+                when {
+                    receives++ == 0 -> packets
+                    receives == 2 -> later
+                    releaseSeen && !lateSent -> { lateSent = true; afterRelease }
+                    else -> emptyList()
+                }
+            }, ackWindow = {}, connected = { true }, log = log)
     }
 
     // Chunk 1 never arrives: the hardware failure in issue #32, where the camera never resent it.
@@ -174,6 +186,34 @@ class ActionFileTransferTest {
         assertTrue(t.stalled)
         assertEquals(600L, t.contiguousEnd)
         assertArrayEquals(original.copyOf(600), out.toByteArray())
+    }
+
+    @Test fun `a stall reports what the camera sent while it waited`() {
+        val logs = mutableListOf<String>()
+        val stray = packet(16, frame(0x21, 7, ByteArray(20), id = transferId + 5))
+        assertFalse(ActionFileTransfer(file, 0, transferId, out) {}.runOnce(holed, later = listOf(stray),
+            log = { logs += it }))
+        val stop = logs.single { "stopped at 600/1200" in it }
+        assertTrue(stop, "since chunk 0: 1 datagram, 1 frame of transfer ${transferId + 5}" in stop)
+    }
+
+    @Test fun `a released transfer is waited out and a late copy of its missing chunk is reported`() {
+        val logs = mutableListOf<String>()
+        val late = packet(16, frame(0x21, 1, original.copyOfRange(600, 900)))
+        assertFalse(ActionFileTransfer(file, 0, transferId, out) {}.runOnce(holed, afterRelease = listOf(late),
+            log = { logs += it }))
+        val settled = logs.single { it.startsWith("datalink: released transfer $transferId:") }
+        assertTrue(settled, "1 more frame for it" in settled)
+        assertTrue(settled, "chunk 1 arrived after the transfer had given up on it" in settled)
+        // Released, not resumed: the late chunk is not written, so the restart offset stays put.
+        assertArrayEquals(original.copyOf(600), out.toByteArray())
+    }
+
+    @Test fun `an unanswered request is released and logged as silent`() {
+        val logs = mutableListOf<String>()
+        assertFalse(ActionFileTransfer(file, 0, transferId, out) {}.runOnce(emptyList(), log = { logs += it }))
+        assertTrue(logs.joinToString("\n"), logs.any { "since the request: 0 datagrams" in it })
+        assertTrue(logs.joinToString("\n"), logs.any { "released transfer $transferId: none of its frames" in it })
     }
 
     @Test fun `a silent camera is a stall but a bad frame is not`() {

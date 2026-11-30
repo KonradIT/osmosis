@@ -641,6 +641,34 @@ The camera still gets eight seconds to send the first chunk. A restart that adds
 retried once before the download stops. A corrupt frame, a released transfer or a lost connection
 ends it at once. [Tester logs](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7227379731)
 
+**Transfer slots, releases and resends in retail AC101 V01.10.00.40.** The camera keeps two
+transfer slots.
+- **New requests.** `DjiTransSrv_SessionRealloc` (`0x476088`) gives a new request a free slot. If
+  none is free, it takes over a slot whose transfer has sent its last chunk and is running the push
+  timer (state 2). Otherwise it drops the request without replying: "alloc new Session fail" in
+  `DjiTransSrv_MainProc` (`0x47d22c`).
+- **Releases.** A release (`4a x4`) for a live transfer sets that slot's abort flag at once (`+0x10c`,
+  "APP request Stop" in `DjiTransSrv_RecvMsg`, `0x4772dc`). The transfer ends when the transfer task
+  processes the release. A release for an ID that holds no slot is dropped ("Abort message is
+  InValid").
+- **Resends.** An ACK's (chunk, count) pairs go into the slot's resend queue through
+  `DjiTransSrv_ResendQueAdd`. A pair is accepted if it starts below the send counter and ends at or
+  before it. `DjiTransSrv_DoResend` then reads each listed chunk from the card again and sends it
+  ahead of new chunks. After the final chunk, an ACK that carries a new confirm and pairs makes the
+  camera resend everything from the confirm point. Why no resend has ever arrived on hardware is still
+  open: the ACK format has not changed since the 2026-11-27 logs.
+- **Firmware bug.** For a slot that is already free, `DjiTransSrv_SessionFree` (`0x4726c0`) logs "not
+  exec free again" and then decrements the busy count (`0x1b5e080+0x22`) anyway. A double free would
+  therefore leave the camera refusing every new transfer. No log has shown one.
+
+On 2026-11-30 a 97 MB original lost chunk 165 when chunk 990 had already arrived. The automatic
+restart went out within 3 ms of the release and got nothing in eight seconds. The next restart
+streamed, then lost chunk 184. After that no request was answered, screen-nails included. The log
+could not say whether the camera was still sending anything. Osmosis now waits for a released
+transfer to go quiet before restarting: 500 ms without its frames, five seconds at most. It logs what
+arrived meanwhile: every datagram, any frames of other transfers, and the missing chunk if it turns
+up late. [Tester log](https://github.com/KonradIT/osmosis/issues/32#issuecomment-7287441400)
+
 The local Mavic 3 capture `mavic3_media_browse.pcap` has a 16,824-byte JPEG thumbnail in transfer
 `0x12` that exercises this framing. An Android 14 emulator verified the original-file path with a
 simulated Action 1. A stock Action 1 sent 1,728,800 of 2,486,428,346 bytes of `DJI_0819.MP4`

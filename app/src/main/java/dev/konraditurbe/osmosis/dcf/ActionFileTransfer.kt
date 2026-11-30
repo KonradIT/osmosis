@@ -10,6 +10,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.TreeMap
 
 /** One file or JPEG rendition on the already paired AC101 album session. All socket access stays on its owner thread. */
@@ -45,9 +46,25 @@ internal class ActionFileTransfer(
      */
     internal var stallTimeoutNs = 2_000_000_000L
 
+    /**
+     * After a stalled transfer is released, how long its chunks must stop arriving before [run] returns,
+     * and the most it waits for that. Retail AC101 V01.10.00.40 runs two transfer slots
+     * (`DjiTransSrv_SessionRealloc`). A request that finds both busy, neither of them past its last
+     * chunk, is dropped without a reply ("alloc new Session fail"), and a release only frees its slot
+     * once the transfer task gets to it. In issue #32 both restarts sent within 3 ms of a release went
+     * unanswered for the full [startTimeoutNs].
+     */
+    internal var settleQuietNs = 500_000_000L
+    internal var settleMaxNs = 5_000_000_000L
+
     /** True when [run] gave up because no new in-order chunk arrived, not because of a bad frame or a disconnect. */
     var stalled = false
         private set
+
+    // Traffic since the last in-order chunk (or the request), for the log line when the transfer gives up.
+    private var datagramsSinceProgress = 0
+    private var strayFrames = 0
+    private var strayId = -1
 
     /** Absolute end of the bytes written in order so far. A new request from here appends cleanly. */
     val contiguousEnd: Long get() = written
@@ -100,7 +117,8 @@ internal class ActionFileTransfer(
         if (jpeg == null && (file.sizeBytes !in 1..0xffffffffL || offset !in 0 until file.sizeBytes)) return false
         if (jpeg != null && offset != 0L) return false
         val frames = AlbumFrames(session)
-        var lastProgress = System.nanoTime()
+        val started = System.nanoTime()
+        var lastProgress = started
         var lastAck = lastProgress
         var acks = 0
         log("datalink: $label ${file.name} index=${file.fileIndex} segment=${file.segmentIndex} offset=$offset transfer=$id")
@@ -109,14 +127,26 @@ internal class ActionFileTransfer(
             while (connected() && !finished) {
                 val before = next
                 for (packet in receive()) {
-                    frames.accept(packet) { p -> if (!finished) accept(p) }
+                    datagramsSinceProgress++
+                    frames.accept(packet) { p ->
+                        if (isStray(p)) { strayFrames++; strayId = u16(p, 4) }
+                        if (!finished) accept(p)
+                    }
                 }
                 ackWindow()
                 val now = System.nanoTime()
-                if (next != before) lastProgress = now
+                if (next != before) {
+                    lastProgress = now
+                    datagramsSinceProgress = 0
+                    strayFrames = 0
+                }
                 if (now - lastProgress >= if (highest < 0) startTimeoutNs else stallTimeoutNs) {
                     stalled = true
-                    throw IOException("waiting for chunk $next (highest=$highest, state frames=$stateCount, transfer ACKs=$acks)")
+                    val heard = "from the camera since " + (if (next == 0L) "the request" else "chunk ${next - 1}") +
+                        ": ${count(datagramsSinceProgress, "datagram")}" +
+                        (if (strayFrames > 0) ", ${count(strayFrames, "frame")} of transfer $strayId" else "")
+                    throw IOException("waiting for chunk $next (highest=$highest, state frames=$stateCount, " +
+                        "transfer ACKs=$acks; $heard)")
                 }
                 if (!finished && (sawState || (highest >= 0 && now - lastProgress > 400_000_000L)) &&
                     now - lastAck >= 250_000_000L) {
@@ -131,9 +161,58 @@ internal class ActionFileTransfer(
             return false
         } finally {
             send(DcfTransferProbe.release(0x20, id))
+            if (stalled) settle(frames, receive, ackWindow, connected, log)
         }
-        if (finished) log("datalink: received ${file.name} through byte $written/$endOffset")
+        if (finished) {
+            val seconds = (System.nanoTime() - started) / 1e9
+            val rate = if (jpeg == null && seconds >= 1.0)
+                String.format(Locale.ROOT, " in %.1f s (%.2f MB/s)", seconds, (written - offset) / 1e6 / seconds) else ""
+            log("datalink: received ${file.name} through byte $written/$endOffset$rate")
+        }
         return finished
+    }
+
+    /** A transfer frame that belongs to another transfer: one the camera is still sending after its release. */
+    private fun isStray(p: ByteArray) =
+        p.size >= 10 && p[0] == 0x4a.toByte() && u16(p, 4) != id && u16(p, 2) and 0xfff == p.size
+
+    /**
+     * Wait for a released transfer to go quiet before the caller asks again, and log what came: whether
+     * the camera kept sending it, for how long, and whether the chunk it stalled on arrived after all
+     * (a resend that came too late). The window ACK keeps going so the camera is not held up by us.
+     */
+    private fun settle(frames: AlbumFrames, receive: () -> List<ByteArray>, ackWindow: () -> Unit,
+                       connected: () -> Boolean, log: (String) -> Unit) {
+        val start = System.nanoTime()
+        var lastOwn = start
+        var own = 0
+        var datagrams = 0
+        var missingArrived = false
+        var now = start
+        while (connected()) {
+            for (packet in receive()) {
+                datagrams++
+                frames.accept(packet) { p ->
+                    if (p.size >= 10 && p[0] == 0x4a.toByte() && u16(p, 4) == id && u16(p, 2) and 0xfff == p.size) {
+                        own++
+                        lastOwn = System.nanoTime()
+                        if (p[1].toInt() == 0x21 && u32(p, 6) == next) missingArrived = true
+                    }
+                }
+            }
+            ackWindow()
+            now = System.nanoTime()
+            if (now - lastOwn >= settleQuietNs || now - start >= settleMaxNs) break
+        }
+        val ms = (now - start) / 1_000_000
+        val what = when {
+            own == 0 -> "none of its frames in $ms ms"
+            now - lastOwn >= settleQuietNs ->
+                "${count(own, "more frame")} for it, the last ${(lastOwn - start) / 1_000_000} ms after the release"
+            else -> "the camera was still sending it $ms ms after the release (${count(own, "frame")})"
+        }
+        log("datalink: released transfer $id: $what, ${count(datagrams, "datagram")} in all" +
+            if (missingArrived) " — chunk $next arrived after the transfer had given up on it" else "")
     }
 
     private fun accept(p: ByteArray) {
@@ -197,7 +276,10 @@ internal class ActionFileTransfer(
          *
          * On hardware a stalled transfer never recovered by itself, while a fresh request from the
          * last in-order byte started streaming every time it was tried by hand (6 of 6 in issue #32).
-         * This does that restart automatically. A restart that brings no new bytes counts against
+         * This does that restart automatically, once the released transfer has gone quiet ([run] waits
+         * for that, because the camera drops a request that finds both its transfer slots busy). The
+         * first automatic restarts went out within 3 ms of the release and were never answered
+         * (issue #32, 2026-11-30). A restart that brings no new bytes counts against
          * [MAX_IDLE_RESTARTS], so a camera that has stopped answering still ends the download. Bad
          * frames, a released transfer and a disconnect are not stalls and end it at once, leaving the
          * contiguous prefix for the next Download.
@@ -230,6 +312,8 @@ internal class ActionFileTransfer(
 }
 
 private fun u32(b: ByteArray, at: Int) = u16(b, at).toLong() or (u16(b, at + 2).toLong() shl 16)
+
+private fun count(n: Int, noun: String) = "$n $noun" + if (n == 1) "" else "s"
 
 /** SW UDP can coalesce envelopes, and a DUML frame can straddle two download-channel envelopes. */
 internal class AlbumFrames(private val session: Int) {
