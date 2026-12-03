@@ -16,6 +16,9 @@ Works with the **DJI Osmo Nano**, **Osmo Pocket 3 / 4 and DJI Action 5 Pro / 6**
 
 **Drones:** offload over QuickTransfer is **verified working only on the DJI Mavic 3**. Work is ongoing to support more DJI airframes.
 
+> [!NOTE]
+> DJI Osmo Action 1 users: Download the `-action1.apk` version instead. The Action 1 uses different offload protocol than all the other cameras. The code lives in a specific branch, `support-osmo-action-1`.
+
 Read The Verge's review of an early version of the app:
 
 [![image](https://platform.theverge.com/wp-content/uploads/sites/2/2026/08/verge-osmo-pocket-4p-sean-hollister-1-5.jpg?quality=90&strip=all&w=500)](https://www.theverge.com/tech/981852/osmosis-app-download-dji-osmo-camera-video-mimo-replacement)
