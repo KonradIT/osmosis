@@ -58,10 +58,81 @@ jobs:
           name: app-debug
           path: app/build/outputs/apk/debug/*.apk
 
-      # Release APK only. The debug build stays an Actions artifact (above) where it is useful
-      # for triage, and never becomes a release asset: it is signed with the debug key, so a tester
-      # who grabs it instead of the real one gets "App not installed" over their existing install.
-      # That happened on v1.3.1-rc1 and had to be cleaned up by hand.
+  # The Osmo Action 1 build, from the tip of support-osmo-action-1 at the time of the release, as
+  # app-release-action1.apk. Same key, so it installs over a stable build and back, but it keeps the
+  # branch's own versionName and versionCode: Android refuses it over a stable build whose code is
+  # higher.
+  action1:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout support-osmo-action-1 and submodules
+        uses: actions/checkout@v4
+        with:
+          ref: support-osmo-action-1
+          submodules: recursive
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v3
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Decode keystore
+        run: printf "%s" "${{ secrets.APP_KEYSTORE }}" | base64 --decode > app-keystore.jks
+
+      - name: Create keystore.properties
+        run: |
+          cat > keystore.properties <<EOF
+          storePassword=${{ secrets.STOREPASSWORD }}
+          keyPassword=${{ secrets.KEYPASSWORD }}
+          keyAlias=${{ secrets.KEYALIAS }}
+          storeFile=../app-keystore.jks
+          EOF
+
+      - name: Build release APK
+        run: bash ./gradlew assembleRelease
+
+      - name: Add the -action1 suffix
+        run: |
+          for apk in app/build/outputs/apk/release/*.apk; do mv "$apk" "${apk%.apk}-action1.apk"; done
+          ls -l app/build/outputs/apk/release/
+
+      - name: Upload Action 1 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-action1
+          path: app/build/outputs/apk/release/*-action1.apk
+
+  # One job creates the draft, so the two builds can't race each other into two drafts. A failed
+  # Action 1 build doesn't hold up the release: the draft then carries app-release.apk alone.
+  #
+  # Release APKs only. The debug build stays an Actions artifact (above) where it is useful
+  # for triage, and never becomes a release asset: it is signed with the debug key, so a tester
+  # who grabs it instead of the real one gets "App not installed" over their existing install.
+  # That happened on v1.3.1-rc1 and had to be cleaned up by hand. F-Droid's Binaries check
+  # fetches app-release.apk by name, so that asset must keep its name.
+  release:
+    needs: [build, action1]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: app-release
+          path: dist
+
+      - name: Download Action 1 APK
+        if: ${{ needs.action1.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: app-release-action1
+          path: dist
+
       - name: Create draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -69,6 +140,6 @@ jobs:
           name: Osmosis ${{ github.ref_name }}
           draft: true
           files: |
-            app/build/outputs/apk/release/*.apk
+            dist/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
