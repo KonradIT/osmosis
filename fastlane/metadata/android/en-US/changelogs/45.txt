@@ -1,0 +1,5 @@
+- Looping videos are grouped like bursts, so every split clip shows up (#49)
+- Swipe to the next or previous item while a video is playing, thanks to @balazstanka in https://github.com/KonradIT/osmosis/pull/51
+- Cameras with an SD card and built-in storage now list both in full (Osmo Action 6, #53)
+- If a VPN, ad blocker or firewall keeps Android from reaching the camera, Osmosis says so instead of reporting no media
+- Osmo Action 1: get app-release-action1.apk from the GitHub release
