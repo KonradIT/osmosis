@@ -37,7 +37,13 @@ data class CameraModel(
     // Action 1 through 6, the Pocket 3, 4 and 4 Pro, and their Xtra rebadges, which inherit it from the
     // DJI twin in resolve(). Not the Nano (so not the Atto either), the 360 or the drones.
     val livestream: Boolean = false,
+    // Older Osmo Actions list their album as DCF descriptors instead of CompositePack paths, and Mimo
+    // 2.10.9 fetches their originals over a different HTTP route per model. See [LegacyActionAlbum].
+    val legacyAlbum: LegacyActionAlbum? = null,
 ) {
+    /** Action 2 serves indexed originals on `/v1?file_index=`; Action 3 serves them by path on `/v2`. */
+    enum class LegacyActionAlbum { ACTION_2, ACTION_3 }
+
     /** The SetPairingPIN token this device expects: a drone only releases WiFi creds to "DJI FLY". */
     val pairingToken: String get() = if (isDrone) "DJI FLY" else "osmo"
 
@@ -68,8 +74,8 @@ data class CameraModel(
             // confirmed it). It has no offload config of its own, so it keeps the defaults it got while
             // unlisted; it's here so it can stream.
             0x0006 to CameraModel("Osmo Action", livestream = true),
-            0x0010 to CameraModel("Osmo Action 2", livestream = true),
-            0x0012 to CameraModel("Osmo Action 3", livestream = true),
+            0x0010 to CameraModel("Osmo Action 2", livestream = true, legacyAlbum = LegacyActionAlbum.ACTION_2),
+            0x0012 to CameraModel("Osmo Action 3", livestream = true, legacyAlbum = LegacyActionAlbum.ACTION_3),
             // Tester-confirmed 2026-08-24: pair, BLE creds, a WPA2 AP, datalink on 9004.
             // Thanks to Ave for sending over the golden test files. All verified against the actual hardware.
             // Everything seems to work as expected.

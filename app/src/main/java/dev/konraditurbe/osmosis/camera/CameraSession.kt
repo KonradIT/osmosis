@@ -1,8 +1,12 @@
 package dev.konraditurbe.osmosis.camera
 
+import dev.konraditurbe.osmosis.ble.CameraModel.LegacyActionAlbum
 import dev.konraditurbe.osmosis.core.CameraFile
 import dev.konraditurbe.osmosis.core.StorageRules
+import dev.konraditurbe.osmosis.dcf.DcfAddressing.Route
+import dev.konraditurbe.osmosis.dcf.DcfRecords
 import dev.konraditurbe.osmosis.duml.DjiCrc
+import dev.konraditurbe.osmosis.net.ActionHttpMedia
 import dev.konraditurbe.osmosis.net.DumlSession
 import dev.konraditurbe.osmosis.net.DumlTransport
 
@@ -26,7 +30,14 @@ class CameraSession(
     log: (String) -> Unit,
     port: Int = 9004,
     tcpPoke: Boolean = true,
+    /** Set for Osmo Action 2 and 3, which list DCF descriptors and serve originals over HTTP. */
+    private val legacyAlbum: LegacyActionAlbum? = null,
 ) : DumlSession(log, port, tcpPoke, isDrone = false) {
+
+    private val dcfRoute = if (legacyAlbum == LegacyActionAlbum.ACTION_3) Route.V2 else Route.V1
+
+    @Volatile override var httpServing: Boolean? = null
+        private set
 
     /**
      * Remaining hex-dump budget for this session, in bytes of manifest.
@@ -366,8 +377,40 @@ class CameraSession(
         noteEndedStores(files, sdOldest != null, intOldest != null)
         log("datalink: parsed ${files.size} media files (newest page; ${cursorLog()}; more=$moreAvailable)")
         logPageEvidence(files, files, NEWEST_SD, NEWEST_INTERNAL)
+        if (legacyAlbum != null && files.any { it.isIndexed }) {
+            // Prefer small originals. A missing or stale item should not hide a valid route.
+            val samples = files.filter { it.isIndexed }.sortedBy { it.sizeBytes }.take(2)
+            val route = checkAlbumRoute(samples, ActionHttpMedia(ip, log))
+            httpServing = route != null
+            log("datalink: HTTP media route: ${route ?: "no original verified"}")
+        }
         onFetchProgress?.invoke(100)
         return files
+    }
+
+    /**
+     * Fetch a listed original's first bytes over HTTP while the datalink keeps getting ACKs and a 1 Hz
+     * presence beat: an Action 2/3 drops the session if the app goes quiet during the check.
+     */
+    private fun checkAlbumRoute(samples: List<CameraFile>, probe: ActionHttpMedia): Route? {
+        var lastRx = System.nanoTime()
+        var lastPresence = lastRx
+        val deadline = lastRx + 12_000_000_000L
+        return probe.checkWhileConnected(samples, listOf(dcfRoute), retry = false) {
+            if (!tx.isOpen || System.nanoTime() >= deadline) return@checkWhileConnected false
+            val packets = recvAll(200)
+            parseStatus(packets)
+            val now = System.nanoTime()
+            if (packets.isNotEmpty()) lastRx = now
+            sendAck()
+            if (now - lastPresence >= 1_000_000_000L) {
+                holdPlayback()
+                lastPresence = now
+            }
+            val peerActive = now - lastRx <= 3_000_000_000L
+            if (!peerActive) log("datalink: camera stopped answering during the HTTP check")
+            peerActive
+        }
     }
 
     /**
@@ -452,7 +495,7 @@ class CameraSession(
     private fun stepTransfer(t: ListTransfer, step: Int, raw: ByteArray, from: Int = 0): Boolean {
         val name = if (t.ctr == SD_QUERY_CTR) "SD" else "internal"
         val bytes = manifestBytes(raw, requestCtr = t.ctr)
-        val records = countMediaPaths(bytes)
+        val records = listRecordCount(bytes)
         var answer = answerState(raw, t.ctr, from)
         // Where the body writes a count, every declared record being in settles it, flag or no flag.
         if (answer == Answer.STREAMING && bytes.size >= 4 && u32le(bytes, 0) in 1..COUNT_MAX.toLong() &&
@@ -524,7 +567,7 @@ class CameraSession(
             if (!sd.released) stepTransfer(sd, batch, blob.toByteArray(), from = first.size)
         }
         val again = blob.toByteArray()
-        val n = countMediaPaths(manifestBytes(again, requestCtr = SD_QUERY_CTR))
+        val n = listRecordCount(manifestBytes(again, requestCtr = SD_QUERY_CTR))
         log("datalink: SD retry -> $n record(s)")
         return again
     }
@@ -1659,7 +1702,7 @@ class CameraSession(
             val files = bytes.takeIf { it.isNotEmpty() }?.let { decodeManifest(it, store) } ?: emptyList()
             val info = SliceInfo(
                 declared = if (bytes.size >= 4) u32le(bytes, 0).toInt() else -1,
-                records = countMediaPaths(bytes),
+                records = listRecordCount(bytes),
                 endMarker = hasEndMarker(bytes),
                 ended = (tally[ctr]?.get(0x03) ?: 0) > 0)
             lastSlices[if (ctr == SD_QUERY_CTR) SD_STORE else INTERNAL_STORE] = info
@@ -1693,8 +1736,12 @@ class CameraSession(
         log("datalink: per-store lists — SD ${sd.size}, internal ${internal.size} (no probing needed)")
         // Internal first: it is the larger store on every camera we have, so on the rare overlap the
         // kept copy is the one more likely to be right.
-        return (internal.map { it.copy(storage = 1, storageKnown = true) } +
-            sd.map { it.copy(storage = 0, storageKnown = true) }).distinctBy { it.path }
+        // An Action 2/3 descriptor carries its own storage, and both stores can hold the same name.
+        fun fromStore(files: List<CameraFile>, mount: Int) = files.map {
+            it.copy(storage = if (it.isIndexed) it.storage else mount, storageKnown = true)
+        }
+        return (fromStore(internal, 1) + fromStore(sd, 0))
+            .distinctBy { if (it.isIndexed) "${it.storage}:${it.path}" else it.path }
     }
 
     /**
@@ -1822,7 +1869,15 @@ class CameraSession(
 
     /** Distinct media paths seen so far — lets the collect loop stop once the list stops growing. */
     private fun distinctPaths(blob: java.io.ByteArrayOutputStream): Int =
-        countMediaPaths(manifestBytes(blob.toByteArray()))
+        listRecordCount(manifestBytes(blob.toByteArray()))
+
+    /** Media paths in a list body, or the declared count of a complete Action 2/3 descriptor list. */
+    private fun listRecordCount(bytes: ByteArray): Int {
+        val paths = countMediaPaths(bytes)
+        if (paths == 0 && legacyAlbum != null && DcfRecords.decodeAction1(bytes, variableRecords = true).isNotEmpty())
+            return u32le(bytes, 0).toInt()
+        return paths
+    }
 
     private val primaryExts = setOf("MP4", "MOV", "JPG", "JPEG", "DNG", "OSV", "INSV", "HEIC")
     private val proxyExts = setOf("LRF", "LRV")
@@ -1888,6 +1943,16 @@ class CameraSession(
     }
 
     private fun decodeManifest(bytes: ByteArray, store: String = ""): List<CameraFile> {
+        // An Osmo Action 2/3 lists DCF descriptors instead of CompositePack: no paths, files addressed
+        // by packed index. The header is self-describing ([u32 count][u32 totalBytes] where totalBytes
+        // covers itself), and a list that carries CompositePack paths is decoded as CompositePack.
+        val dcf = if (legacyAlbum == null || countMediaPaths(bytes) > 0) emptyList()
+            else DcfRecords.decodeAction1(bytes, variableRecords = true)
+        if (dcf.isNotEmpty()) {
+            log("datalink: decoded ${dcf.size} DCF index records${storeTag(store)} (older Osmo Action)")
+            dumpManifest(bytes)
+            return dcf.map { it.toCameraFile(dcfRoute) }
+        }
         val comp = decodeComposite(bytes, store)
         if (comp.isNotEmpty()) {
             log("datalink: decoded ${comp.size} CompositePack records${storeTag(store)} " +

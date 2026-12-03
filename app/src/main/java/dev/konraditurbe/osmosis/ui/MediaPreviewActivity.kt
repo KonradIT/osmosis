@@ -31,6 +31,7 @@ import dev.konraditurbe.osmosis.core.CameraFile
 import dev.konraditurbe.osmosis.core.TrimRange
 import dev.konraditurbe.osmosis.core.previewCandidates
 import dev.konraditurbe.osmosis.core.urlPath
+import dev.konraditurbe.osmosis.dcf.DcfAddressing.Route
 import dev.konraditurbe.osmosis.net.FrameCapture
 import dev.konraditurbe.osmosis.net.Highlights
 import dev.konraditurbe.osmosis.net.HttpClient
@@ -208,7 +209,12 @@ class MediaPreviewActivity : AppCompatActivity() {
         intent.getStringExtra(EXTRA_RES), intent.getStringExtra(EXTRA_PROXY),
         handle = intent.getLongExtra(EXTRA_HANDLE, 0L),
         sizeBytes = intent.getLongExtra(EXTRA_SIZE, 0L),
-        resolution = intent.getStringExtra(EXTRA_RESOLUTION))
+        resolution = intent.getStringExtra(EXTRA_RESOLUTION),
+        mtimeEpoch = intent.getLongExtra(EXTRA_MTIME, 0L),
+        mediaType = intent.getIntExtra(EXTRA_TYPE, -1),
+        fileIndex = intent.getLongExtra(EXTRA_FILE_INDEX, 0L),
+        segmentIndex = intent.getIntExtra(EXTRA_SEGMENT, 0),
+        dcfRoute = Route.values().firstOrNull { it.name == intent.getStringExtra(EXTRA_ROUTE) } ?: Route.V1)
 
     /** Tap the media to toggle overlays; a horizontal fling moves to the prev/next item, even while a
      *  video plays. Swipe **left = next**, **right = previous**. A photo also
@@ -864,6 +870,12 @@ class MediaPreviewActivity : AppCompatActivity() {
         private const val EXTRA_RES = "res"          // fps label ("25fps")
         private const val EXTRA_RESOLUTION = "resolution"  // pixel W×H ("3840x2160") from the manifest
         private const val EXTRA_PROXY = "proxy"
+        // An indexed file (drone, Osmo Action 2/3) is addressed by these, not by its path.
+        private const val EXTRA_FILE_INDEX = "file_index"
+        private const val EXTRA_SEGMENT = "segment_index"
+        private const val EXTRA_ROUTE = "dcf_route"
+        private const val EXTRA_TYPE = "media_type"
+        private const val EXTRA_MTIME = "mtime"
         private const val EXTRA_IP = "ip"
         const val EXTRA_POSITION = "position"
         const val EXTRA_QUEUED = "queued"
@@ -888,6 +900,11 @@ class MediaPreviewActivity : AppCompatActivity() {
                 putExtra(EXTRA_RES, file.resLabel)
                 putExtra(EXTRA_RESOLUTION, file.resolution)
                 putExtra(EXTRA_PROXY, file.proxyPath)
+                putExtra(EXTRA_FILE_INDEX, file.fileIndex)
+                putExtra(EXTRA_SEGMENT, file.segmentIndex)
+                putExtra(EXTRA_ROUTE, file.dcfRoute.name)
+                putExtra(EXTRA_TYPE, file.mediaType)
+                putExtra(EXTRA_MTIME, file.mtimeEpoch)
                 putExtra(EXTRA_IP, ip)
                 putExtra(EXTRA_POSITION, position)
                 putExtra(EXTRA_QUEUED, queued)

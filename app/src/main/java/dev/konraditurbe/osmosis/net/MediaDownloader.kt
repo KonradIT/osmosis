@@ -87,7 +87,9 @@ class MediaDownloader(
 
     private fun downloadOne(f: CameraFile, remote: Long, tick: (Long) -> Unit): Result {
         val resolver = context.contentResolver
-        val key = "dl_" + f.path
+        // An older Action's DCF names repeat across stores and cards, so key its partial by index too.
+        val key = if (f.isActionDcf) "action_${f.fileIndex}:${f.segmentIndex}_${f.mtimeEpoch}_${f.sizeBytes}"
+            else "dl_" + f.path
 
         var u = prefs.getString(key, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
         val tracked = u
@@ -103,7 +105,7 @@ class MediaDownloader(
             ?: run { log("open failed: ${f.name}"); prefs.edit().remove(key).apply(); return Result.FAILED }
         val startOffset = pfd.statSize.coerceAtLeast(0L)
 
-        if (remote > 0 && startOffset >= remote) {
+        if (remote > 0 && (startOffset == remote || (!f.isActionDcf && startOffset > remote))) {
             pfd.close(); markComplete(uri); prefs.edit().remove(key).apply(); return Result.SAVED
         }
         if (startOffset > 0) log("resuming ${f.name} at ${startOffset / 1_000_000} MB")
@@ -140,8 +142,18 @@ class MediaDownloader(
             if (attempt > 0) offset = pfdN.statSize.coerceAtLeast(0L)
 
             val fos = FileOutputStream(pfdN.fileDescriptor)
+            if (f.isActionDcf && remote > 0 && offset > remote) {
+                // A partial longer than the listed original isn't this file. Start it over.
+                fos.channel.truncate(0L)
+                offset = 0L
+            }
             fos.channel.position(offset)
-            val outcome = http.download(f.urlPath(), fos, offset) { total -> tick(total) }
+            // An older Action's original is checked against its listed size and media signature, since
+            // some of its web servers answer a URL they don't serve with an HTML page.
+            val outcome = http.download(f.urlPath(), fos, offset, f.takeIf { it.isActionDcf }) { total -> tick(total) }
+            if (f.isActionDcf && outcome == HttpClient.Fetch.FAILED && pfdN.statSize > offset) {
+                runCatching { fos.channel.truncate(offset) }
+            }
             runCatching { fos.flush(); fos.close() }
             var after = pfdN.statSize.coerceAtLeast(0L)
 
@@ -154,10 +166,10 @@ class MediaDownloader(
             }
             pfdN.close()
 
-            if (outcome == HttpClient.Fetch.DONE) {
+            if (outcome == HttpClient.Fetch.DONE && (!f.isActionDcf || remote == 0L || after == remote)) {
                 markComplete(uri); prefs.edit().remove(key).apply(); return Result.SAVED
             }
-            if (remote > 0 && after >= remote) {
+            if (!f.isActionDcf && remote > 0 && after >= remote) {
                 markComplete(uri); prefs.edit().remove(key).apply(); return Result.SAVED
             }
 
@@ -266,7 +278,7 @@ class MediaDownloader(
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, albumFolder(relPath, f))
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         return context.contentResolver.insert(collection, values)
@@ -302,10 +314,19 @@ class MediaDownloader(
         /** Pause before a resume, multiplied by the barren-attempt count (0.75 s, 1.5 s, 2.25 s, …). */
         private const val RESUME_BACKOFF_MS = 750L
 
+        /** An older Action's `DJI_0001.MP4` repeats per store and DCF directory, so it gets a folder per both. */
+        private fun albumFolder(root: String, file: CameraFile): String {
+            if (!file.isActionDcf) return root
+            val directory = dev.konraditurbe.osmosis.dcf.DcfIndex.dirName(file.fileIndex)
+            return "$root/Action-${file.storage}/$directory"
+        }
+
         /**
          * True if [file] is already fully saved **in its Osmosis folder**. Matched by display name,
-         * relative path and **completed** state (`IS_PENDING=0`) — NOT by exact byte size. A completed
-         * row is only ever written after a full transfer, so name + folder is sufficient proof. (An
+         * relative path and **completed** state (`IS_PENDING=0`). An older Action's DCF names repeat
+         * after a card swap, so those also require the size the HTTP transfer was checked against.
+         * Elsewhere a completed row is only ever written after a full transfer, so name + folder is
+         * sufficient proof. (An
          * exact-size match false-negatived files whose manifest size disagreed slightly with the stored
          * bytes, re-saving them as duplicates every run.)
          *
@@ -338,11 +359,18 @@ class MediaDownloader(
                 else -> "Download/Osmosis"
             }
             val proj = arrayOf(MediaStore.MediaColumns._ID)
+            val action = file.isActionDcf
+            val sized = action && file.sizeBytes > 0
             val sel = "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.IS_PENDING}=0" +
-                " AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                (if (action) " AND ${MediaStore.MediaColumns.RELATIVE_PATH} IN (?, ?)"
+                else " AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?") +
+                if (sized) " AND ${MediaStore.MediaColumns.SIZE}=?" else ""
+            val folder = albumFolder(relPath, file)
+            val args = if (action) mutableListOf(file.name, folder, "$folder/") else mutableListOf(file.name, "$relPath%")
+            if (sized) args.add(file.sizeBytes.toString())
             return runCatching {
                 context.contentResolver
-                    .query(collection, proj, sel, arrayOf(file.name, "$relPath%"), null)
+                    .query(collection, proj, sel, args.toTypedArray(), null)
                     ?.use { c ->
                         if (c.moveToFirst()) ContentUris.withAppendedId(collection, c.getLong(0)) else null
                     }

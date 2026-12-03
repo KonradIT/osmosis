@@ -85,7 +85,7 @@ Not worth my time or money entertaining insane EU rules. So be it. No Play.
 | Osmo Action 1 | **Verified on hardware** - separate branch `support-osmo-action-1`, thanks to @qdt2k2 @matthewgrzegorczyk for continued testing |
 | Osmo Action 4 | **Verified on hardware**, thanks to Ave @aveao for helping flip this to verified in https://github.com/KonradIT/osmosis/pull/37 |
 | Osmo 360 | Unplanned (needs Mimo to render 360 content) |
-| Osmo Action 2/3 | _Started_ want this camera supported? raise an issue |
+| Osmo Action 2/3 | _Experimental_ HTTP support (Action 2 on `/v1`, Action 3 on `/v2`). Hardware verification pending, raise an issue if you can test |
 | DJI Mavic 3 (QuickTransfer) | **Verified on hardware** |
 | DJI Neo 2 (QuickTransfer) | _Started_ |
 | DJI Mini 3 (QuickTransfer) | _Started_ |

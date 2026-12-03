@@ -1403,7 +1403,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                         // This is the only place in the app that decides which of the two it is.
                         val c: MediaSession =
                             if (m.isDrone) DroneSession(::logLine, m.datalinkPort, bleDroneSerial)
-                            else CameraSession(::logLine, m.datalinkPort, m.tcpPoke)
+                            else CameraSession(::logLine, m.datalinkPort, m.tcpPoke, legacyAlbum = m.legacyAlbum)
                         c.onStatus = { s -> main.post { onCameraStatus(s) } }
                         c.onFetchProgress = { fp -> setConnectProgress(60 + fp * 38 / 100) } // 60→98
                         // Publish before the fetch, not after: fetchFileList owns the next 10-20 s and
@@ -1576,6 +1576,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         imageLoader = loader
         metaLoader = ml
         gridCols = gridColumns()
+        if (!downloadAvailable() && !preserveFilters) toast(getString(R.string.camera_not_serving_files))
         val ad = MediaGridAdapter(this, files, loader, ml, gridCols,
             onOpen = { openPreview(it) }, onLongPress = { onGridLongPress(it) })
         adapter = ad
@@ -1657,10 +1658,13 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                 }
                 // Belt to the guard's braces: the guard is what actually prevents a second run, this
                 // just stops the button looking tappable while one is in flight.
-                isEnabled = !downloadRunning
+                isEnabled = !downloadRunning && downloadAvailable()
             }
         updateBulkDeleteFab()
     }
+
+    /** False only when an Osmo Action 2/3 served none of the listed originals over HTTP. */
+    private fun downloadAvailable() = datalink?.httpServing != false
 
     /**
      * The bulk-delete FAB only exists while Select is on with something ticked — an irreversible
@@ -2037,7 +2041,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
      * `downloadOne` resumes from the partial file's size, so this continues rather than restarts.
      */
     private fun maybeResumeAfterRejoin() {
-        if (!resumeDownloadOnRejoin || downloadRunning || !wifiUp) return
+        if (!resumeDownloadOnRejoin || downloadRunning || !wifiUp || !downloadAvailable()) return
         resumeDownloadOnRejoin = false
         if ((adapter?.selectedCount() ?: 0) == 0) return
         logLine("resuming interrupted download after the WiFi rejoin")
@@ -2057,6 +2061,12 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         val keys = ad.selectedKeys()
         if (jobs.isEmpty()) {
             logLine("No files queued (tap a cell to preview + queue).")
+            return
+        }
+        // Every request would fail, and the downloader would retry each one as a dropped link.
+        if (!downloadAvailable()) {
+            logLine("Download not attempted: the camera isn't serving files over HTTP (no original was verified).")
+            toast(getString(R.string.camera_not_serving_files))
             return
         }
         val trimmed = jobs.count { it.trim != null }
