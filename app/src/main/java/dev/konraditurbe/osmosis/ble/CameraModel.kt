@@ -39,7 +39,7 @@ data class CameraModel(
     val livestream: Boolean = false,
     val legacyAlbum: LegacyActionAlbum? = null,
 ) {
-    enum class LegacyActionAlbum { ACTION_1, ACTION_2, ACTION_3 }
+    enum class LegacyActionAlbum { ACTION_1 }
 
     /** The SetPairingPIN token this device expects: a drone only releases WiFi creds to "DJI FLY". */
     val pairingToken: String get() = if (isDrone) "DJI FLY" else "osmo"
@@ -86,8 +86,8 @@ data class CameraModel(
             0x0006 to OSMO_ACTION,
             0x0007 to OSMO_ACTION,
             0x0082 to OSMO_ACTION,   // hardware-observed: OsmoAction-FB74FD, mfr[cid=e5c0 8200…]
-            0x0010 to CameraModel("Osmo Action 2", livestream = true, legacyAlbum = LegacyActionAlbum.ACTION_2),
-            0x0012 to CameraModel("Osmo Action 3", livestream = true, legacyAlbum = LegacyActionAlbum.ACTION_3),
+            0x0010 to CameraModel("Osmo Action 2", livestream = true),
+            0x0012 to CameraModel("Osmo Action 3", livestream = true),
             // Tester-confirmed 2026-08-24: pair, BLE creds, a WPA2 AP, datalink on 9004.
             // Thanks to Ave for sending over the golden test files. All verified against the actual hardware.
             // Everything seems to work as expected.

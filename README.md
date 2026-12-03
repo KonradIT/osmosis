@@ -82,7 +82,7 @@ Not worth my time or money entertaining insane EU rules. So be it. No Play.
 | Osmo Action 1 | Album listing verified on hardware. Experimental datalink support for thumbnails, screen JPEGs, originals and video previews with stereo audio, pause and seek. Preview playback has been tested on an Android emulator with a simulated camera. |
 | Osmo Action 4 | **Verified on hardware**, thanks to Ave @aveao for helping flip this to verified in https://github.com/KonradIT/osmosis/pull/37 |
 | Osmo 360 | Unplanned (needs Mimo to render 360 content) |
-| Osmo Action 2 / 3 | Experimental HTTP support (Action 2 v1, Action 3 v2). Hardware verification pending. |
+| Osmo Action 2/3 | _Started_ want this camera supported? raise an issue |
 | DJI Mavic 3 (QuickTransfer) | **Verified on hardware** |
 | DJI Neo 2 (QuickTransfer) | _Started_ |
 | DJI Mini 3 (QuickTransfer) | _Started_ |

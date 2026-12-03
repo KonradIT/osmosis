@@ -595,10 +595,8 @@ A request for the files older than the oldest one gets `[0][0]` ("All File Sende
 `DjiTransSrv_GetListInfo` steps back from the cursor with `DjiDCF_FileIdxPreGet` and stops when the
 cursor is the card's first index.
 
-The DCF index identifies the album item independently of the download transport. Mimo 2.10.9
-selects indexed HTTP v1 for Action 2 and path-based HTTP v2 for Action 3. Osmosis retains physical
-paths supplied by a path-based manifest. Action 1 original transfers over HTTP still need hardware
-verification. [Firmware and transport findings](ROADMAP.md#6-older-osmo-action-cameras)
+The DCF index identifies the album item independently of the download transport. Action 1
+original transfers over HTTP still need hardware verification. [Firmware and transport findings](ROADMAP.md#6-older-osmo-action-cameras)
 
 #### Action 1 original download over the datalink
 
@@ -729,7 +727,7 @@ belong to the test images. Hardware confirmation of AC101 JPEG delivery and dime
 and AC101 link checks in `PlaybackVideoPreviewViewNew.canTranscodePreview` enable
 `VideoPreviewerTranscode`. Its `PlaybackRemotePlayer` prepares the selected file index, plays,
 pauses, seeks and stops via `DJIMediaManager`. The renderer attaches a video consumer named
-`PLAYBACK`. DJI documents file-based LRF previews for Action 2 and 3. [DJI's LRF support article](https://support.dji.com/help/content?customId=01700006938&spaceId=17)
+`PLAYBACK`.
 
 Mimo's ARM64 `libdjisdk_jni.so` and the AC101 RTOS agree on the control messages.
 

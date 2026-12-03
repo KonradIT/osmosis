@@ -1,6 +1,5 @@
 package dev.konraditurbe.osmosis.dcf
 
-import dev.konraditurbe.osmosis.core.urlPath
 import dev.konraditurbe.osmosis.core.previewCandidates
 import dev.konraditurbe.osmosis.ble.CameraModel
 import dev.konraditurbe.osmosis.camera.CameraSession
@@ -118,12 +117,11 @@ class Action1RecordsTest {
         assertTrue(files.none { it.isBurst || it.deletable || it.sidecarCandidate() != null })
     }
 
-    @Test fun `v2 uses the supplied camera path when the descriptor includes one`() {
+    @Test fun `a descriptor that names its file keeps that camera path`() {
         val name = "DCIM/DJI_001/DJI_20260706163318_0120_D.MP4".toByteArray()
         val record = descriptor(3, byteArrayOf(13, name.size.toByte()) + name)
-        val file = DcfRecords.decodeAction1(page(record), variableRecords = true).single()
-            .toCameraFile(DcfAddressing.Route.V2)
-        assertEquals("/v2?storage=0&path=${String(name)}", file.urlPath())
+        val file = DcfRecords.decodeAction1(page(record), variableRecords = true).single().toCameraFile()
+        assertEquals(String(name), file.path)
     }
 
     @Test fun `malformed extension lengths reject the entire page`() {
@@ -134,14 +132,8 @@ class Action1RecordsTest {
         assertTrue(DcfRecords.decodeAction1(page(first, truncated), variableRecords = true).isEmpty())
     }
 
-    @Test fun `Action 2 and 3 select their own Mimo URL format for indexed media`() {
-        val raw = page(descriptor(3, byteArrayOf(0), 0x40640002))
-        fun from(id: Int?, name: String?) = CameraSession({}, 9004, true,
-            legacyAlbum = CameraModel.resolve(id, name).legacyAlbum).decodeManifestForTest(raw).single()
+    @Test fun `Action 1 names resolve to the Action 1 album`() {
         assertEquals(CameraModel.LegacyActionAlbum.ACTION_1, CameraModel.resolve(null, "OsmoAction-FB74FD").legacyAlbum)
         assertEquals(CameraModel.LegacyActionAlbum.ACTION_1, CameraModel.resolve(null, "Osmo Action 1").legacyAlbum)
-        assertEquals(DcfUrls.of(0x40640002), from(null, "DJI Action 2").urlPath())
-        assertEquals("/v2?storage=1&path=DCIM/100MEDIA/DJI_0002.MP4", from(0x12, null).urlPath())
-        assertTrue(from(0x12, null).albumKey != from(0x12, null).copy(fileIndex = 0x640002).albumKey)
     }
 }

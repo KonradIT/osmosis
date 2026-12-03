@@ -169,10 +169,7 @@ class MediaDownloader(
             fos.channel.position(offset)
             val outcome = if (originalSession != null) {
                 if (originalSession.downloadOriginal(f, offset, fos, tick)) HttpClient.Fetch.DONE else HttpClient.Fetch.INTERRUPTED
-            } else http.download(f.urlPath(), fos, offset, f.takeIf { it.isActionDcf }) { total -> tick(total) }
-            if (f.isActionDcf && outcome == HttpClient.Fetch.FAILED && pfdN.statSize > offset) {
-                fos.channel.truncate(offset)
-            }
+            } else http.download(f.urlPath(), fos, offset) { total -> tick(total) }
             if (outcome == HttpClient.Fetch.RANGE_IGNORED) {
                 // The server started at byte zero. Discard the partial before the next attempt.
                 runCatching { fos.channel.truncate(0L) }

@@ -1,19 +1,12 @@
 package dev.konraditurbe.osmosis.dcf
 
-import dev.konraditurbe.osmosis.camera.PathAddressing
 import dev.konraditurbe.osmosis.core.CameraFile
 import dev.konraditurbe.osmosis.core.MediaAddressing
 
-/** Addresses indexed album records using the HTTP route selected for the camera. */
+/** Addresses indexed album records over `/v1` ([DcfUrls]). */
 object DcfAddressing : MediaAddressing {
 
-    enum class Route { V1, V2, STATIC }
-
-    override fun original(f: CameraFile): String = when (f.dcfRoute) {
-        Route.V1 -> DcfUrls.of(f.fileIndex, DcfUrls.ORG, f.segmentIndex)
-        Route.V2 -> PathAddressing.byPath(f.storage, f.path)
-        Route.STATIC -> "/${f.path}"
-    }
+    override fun original(f: CameraFile): String = DcfUrls.of(f.fileIndex, DcfUrls.ORG, f.segmentIndex)
 
     /**
      * A video's thumbnail is its [THM][DcfUrls.THM]. **A still has no rendition on the card at all** —
@@ -27,7 +20,7 @@ object DcfAddressing : MediaAddressing {
      * image — the source of a long-running stall in the grid. This is a deliberate deviation.
      */
     override fun thumbnail(f: CameraFile): String = when {
-        f.dcfRoute == Route.V1 && f.isVideo -> DcfUrls.of(f.fileIndex, DcfUrls.THM, f.segmentIndex)
+        f.isVideo -> DcfUrls.of(f.fileIndex, DcfUrls.THM, f.segmentIndex)
         f.ext == "JPG" -> CameraFile.EXIF_THUMB + original(f)
         else -> ""
     }
@@ -39,7 +32,5 @@ object DcfAddressing : MediaAddressing {
      * original.
      */
     override fun previewChain(f: CameraFile): List<String> =
-        if (f.dcfRoute == Route.V1)
-            listOf(DcfUrls.of(f.fileIndex, if (f.isVideo) DcfUrls.LRF else DcfUrls.SCR, f.segmentIndex), original(f))
-        else listOf(original(f))
+        listOf(DcfUrls.of(f.fileIndex, if (f.isVideo) DcfUrls.LRF else DcfUrls.SCR, f.segmentIndex), original(f))
 }

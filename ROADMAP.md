@@ -5,8 +5,8 @@
 | Camera | Album | Original download |
 |---|---|---|
 | Osmo Action (AC101) | BLE pairing, Wi-Fi and indexed listing observed on hardware | HTTP if available, experimental datalink fallback. Original download pending hardware verification. |
-| DJI Action 2 | Indexed and path-based lists supported in code | Mimo selects HTTP v1, pending hardware verification |
-| Osmo Action 3 (AC202) | Indexed and path-based lists supported in code | Mimo selects HTTP v2, pending hardware verification |
+
+Action 2 and 3 work is on the `support-osmo-action-2-3` branch.
 
 The Action 1 advertises IDs `0x0006`, `0x0007` or `0x0082`. Its album fixtures contain
 65-byte DCF descriptors. The AC101 firmware's `DjiTransSrv_SendListFrag` packs a local FAT timestamp
@@ -24,9 +24,7 @@ four other modes. [Hardware reports](https://github.com/KonradIT/Osmosis/issues/
 
 In Mimo 2.10.9, `libdjisdk_jni.so` selects the transport in `FileTransferManager::TransferData`
 (camera-type switch at `0x12ce0e0`). AC101 takes version 0. `CreateHandler` at `0x12ccaa0`
-constructs the ordinary file-transfer handler for that version. Action 2 selects the v1 HTTP handler
-and AC202 selects v2. This explains the reference app's choice while leaving the camera-side HTTP
-question open.
+constructs the ordinary file-transfer handler for that version.
 
 The AC101 Wi-Fi session has a four-second receive timeout with the handshake Osmosis sends.
 In the stock `libswudp.so`, `SW_Pro_Uav_Manage_Check_Deal` checks that timer at `0x20fd4`.
@@ -40,16 +38,13 @@ Osmosis now sends Mimo’s 500 ms Wi-Fi ping during browsing and transfers to re
 Wi-Fi manager can stop the access point after 60 seconds without a refresh.
 [Action 1 heartbeat and test results](MEDIA_PROTOCOL.md#action-1-wi-fi-app-heartbeat)
 
-On Action 2 and 3, Osmosis checks listed originals over HTTP and validates their media signatures.
-Action 1 skips that check. Port 80 refused every connection in every tester session, in RECORD and
+Osmosis doesn't check HTTP on the Action 1. Port 80 refused every connection in every tester session, in RECORD and
 after 30 seconds in work mode 3 (Fly's TRANSCODE), and the check cost about 32 seconds per connect. Selecting a listed
 original and tapping Download starts a datalink transfer. Tapping Play on a video poster starts the
 camera’s transcoded preview over the same session. Trimming still requires HTTP.
 
 An Android 14 emulator exercised the production list and download code against simulated cameras.
-The Action 1 static path, Action 2 v1 and Action 3 v2 each resumed an interrupted MP4 at byte
-1,171. The file saved to MediaStore matched the source SHA-256 in each case. With both Action 1
-URLs returning 404, Osmosis still listed the clip and restored RECORD after the 30-second check.
+With both Action 1 URLs returning 404, Osmosis still listed the clip and restored RECORD after the 30-second check.
 With HTTP unavailable throughout a separate run, the Action 1 datalink fallback resumed an MP4 at
 byte 980, requested a missing chunk and saved a byte-identical original to MediaStore. Replaying a
 captured Mavic 3 transfer independently verified reassembly across real UDP packet boundaries.

@@ -20,7 +20,7 @@ data class DcfRecord(
 ) {
     val storage: Int get() = DcfIndex.storage(fileIndex)
 
-    fun toCameraFile(route: DcfAddressing.Route = DcfAddressing.Route.V1): CameraFile {
+    fun toCameraFile(): CameraFile {
         val extension = when (mediaType) {
             MediaFileType.JPEG -> "JPG"
             MediaFileType.DNG -> "DNG"
@@ -43,7 +43,6 @@ data class DcfRecord(
             path = path,
             thumbPath = path,
             fileIndex = fileIndex,
-            dcfRoute = route,
             mediaType = mediaType,
             segmentIndex = segmentIndex,
             sizeBytes = sizeBytes,

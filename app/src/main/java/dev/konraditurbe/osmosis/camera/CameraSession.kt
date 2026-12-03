@@ -7,11 +7,9 @@ import dev.konraditurbe.osmosis.core.AlbumJpeg
 import dev.konraditurbe.osmosis.core.AlbumVideo
 import dev.konraditurbe.osmosis.dcf.ActionFileTransfer
 import dev.konraditurbe.osmosis.dcf.AlbumFrames
-import dev.konraditurbe.osmosis.dcf.DcfAddressing.Route
 import dev.konraditurbe.osmosis.dcf.DcfRecords
 import dev.konraditurbe.osmosis.dcf.DcfTransferProbe
 import dev.konraditurbe.osmosis.duml.DjiCrc
-import dev.konraditurbe.osmosis.net.ActionHttpMedia
 import dev.konraditurbe.osmosis.net.DumlSession
 import dev.konraditurbe.osmosis.net.DumlTransport
 import java.util.concurrent.ArrayBlockingQueue
@@ -59,7 +57,6 @@ class CameraSession(
     private val httpViaWorkMode = legacyAlbum == LegacyActionAlbum.ACTION_1
     /** List frames must pass their CRC16 too. See [forEachListFrame]. */
     private val strictListFrames = legacyAlbum == LegacyActionAlbum.ACTION_1
-    private var dcfRoute = if (legacyAlbum == LegacyActionAlbum.ACTION_3) Route.V2 else Route.V1
     init { logWorkMode = httpViaWorkMode }
 
     /** The work mode that opened `:80` this session, held for browse and restored on teardown. */
@@ -490,43 +487,9 @@ class CameraSession(
             // after 30 s in TRANSCODE alike. The check cost about 32 s a connect and never succeeded.
             httpServing = false
             log("datalink: Action 1 album uses the datalink for originals, thumbnails and stills (no HTTP check)")
-        } else if (legacyAlbum != null && files.any { it.isIndexed }) {
-            // Prefer small originals. A missing or stale item should not hide a valid route.
-            val samples = files.filter { it.isIndexed }.sortedBy { it.sizeBytes }.take(2)
-            val probe = ActionHttpMedia(ip, log)
-            val route = checkAlbumRoute(samples, listOf(dcfRoute), probe).route
-            httpServing = route != null
-            if (route != null) dcfRoute = route
-            log("datalink: HTTP media route: ${route ?: "no original verified"}")
         }
         onFetchProgress?.invoke(100)
-        return files.map { if (it.isIndexed) it.copy(dcfRoute = dcfRoute) else it }
-    }
-
-    private data class AlbumCheck(val route: Route?, val peerActive: Boolean)
-
-    private fun checkAlbumRoute(samples: List<CameraFile>, routes: List<Route>, probe: ActionHttpMedia,
-                                retry: Boolean = false): AlbumCheck {
-        var lastRx = System.nanoTime()
-        var lastPresence = lastRx
-        val deadline = lastRx + (if (retry) 30L else 12L) * 1_000_000_000L
-        var peerActive = true
-        val route = probe.checkWhileConnected(samples, routes, retry) {
-            if (closing || !tx.isOpen || System.nanoTime() >= deadline) return@checkWhileConnected false
-            val packets = recvAll(200)
-            parseStatus(packets)
-            val now = System.nanoTime()
-            if (packets.isNotEmpty()) lastRx = now
-            sendAck()
-            if (now - lastPresence >= 1_000_000_000L) {
-                holdPlayback()
-                lastPresence = now
-            }
-            peerActive = now - lastRx <= 3_000_000_000L
-            if (!peerActive) log("datalink: camera stopped answering during the HTTP check")
-            peerActive
-        }
-        return AlbumCheck(route, peerActive && !closing && tx.isOpen)
+        return files
     }
 
     private fun reconcileRejoinedMode(current: Int?) {
@@ -2441,18 +2404,16 @@ class CameraSession(
         // CompositePack — no paths, no filenames, files addressed by packed index. Its header is
         // self-describing ([u32 count][u32 totalBytes] where totalBytes covers itself), so this can be
         // tried first without risking a CompositePack manifest being misread as one.
-        // Where a newer Action supplies a physical path, keep the name and mount from its manifest.
         // An Action 1 header's length counts every burst frame, so a complete list with a burst in it
         // is shorter than it says (issue #32: an exact-length decode left the grid empty). Whether the
         // list is complete is the transfer's to say; [collectStores] reads it from the final chunk.
-        val dcf = if (legacyAlbum != null && countMediaPaths(bytes) > 0) emptyList()
-            else DcfRecords.decodeAction1(bytes, variableRecords = legacyAlbum != null,
-                allowShort = legacyAlbum == LegacyActionAlbum.ACTION_1)
+        val dcf = DcfRecords.decodeAction1(bytes, variableRecords = legacyAlbum != null,
+            allowShort = legacyAlbum == LegacyActionAlbum.ACTION_1)
         if (dcf.isNotEmpty()) {
             log("datalink: decoded ${dcf.size} DCF index records${storeTag(store)} (older Osmo Action generation)")
             if (probeTransfers && (legacyAlbum == null || httpViaWorkMode)) probeTransferKinds(dcf.first().fileIndex)
             dumpManifest(bytes)
-            return dcf.map { it.toCameraFile(dcfRoute) }
+            return dcf.map { it.toCameraFile() }
         }
         val comp = decodeComposite(bytes, store)
         if (comp.isNotEmpty()) {

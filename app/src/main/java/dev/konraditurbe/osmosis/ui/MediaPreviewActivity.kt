@@ -1,6 +1,5 @@
 package dev.konraditurbe.osmosis.ui
 
-import dev.konraditurbe.osmosis.dcf.DcfAddressing.Route
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -236,8 +235,7 @@ class MediaPreviewActivity : AppCompatActivity() {
         mtimeEpoch = intent.getLongExtra(EXTRA_MTIME, 0L),
         mediaType = intent.getIntExtra(EXTRA_TYPE, -1),
         fileIndex = intent.getLongExtra(EXTRA_FILE_INDEX, 0L),
-        segmentIndex = intent.getIntExtra(EXTRA_SEGMENT, 0),
-        dcfRoute = Route.values().firstOrNull { it.name == intent.getStringExtra(EXTRA_ROUTE) } ?: Route.V1)
+        segmentIndex = intent.getIntExtra(EXTRA_SEGMENT, 0))
 
     /** Tap the media to toggle overlays; a horizontal fling moves to the prev/next item, even while a
      *  video plays. Swipe **left = next**, **right = previous**. A photo also
@@ -1016,7 +1014,6 @@ class MediaPreviewActivity : AppCompatActivity() {
         const val EXTRA_PATH = "path"
         private const val EXTRA_FILE_INDEX = "file_index"
         private const val EXTRA_SEGMENT = "segment_index"
-        private const val EXTRA_ROUTE = "dcf_route"
         private const val EXTRA_TYPE = "media_type"
         private const val EXTRA_MTIME = "mtime"
         private const val EXTRA_DURATION = "duration"
@@ -1048,7 +1045,6 @@ class MediaPreviewActivity : AppCompatActivity() {
             Intent(ctx, MediaPreviewActivity::class.java).apply {
                 putExtra(EXTRA_FILE_INDEX, file.fileIndex)
                 putExtra(EXTRA_SEGMENT, file.segmentIndex)
-                putExtra(EXTRA_ROUTE, file.dcfRoute.name)
                 putExtra(EXTRA_TYPE, file.mediaType)
                 putExtra(EXTRA_MTIME, file.mtimeEpoch)
                 putExtra(EXTRA_DURATION, file.durationSec)

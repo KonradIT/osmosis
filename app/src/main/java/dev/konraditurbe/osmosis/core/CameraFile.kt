@@ -1,6 +1,5 @@
 package dev.konraditurbe.osmosis.core
 
-import dev.konraditurbe.osmosis.dcf.DcfAddressing
 import dev.konraditurbe.osmosis.dcf.DcfIndex
 
 /**
@@ -107,7 +106,6 @@ data class CameraFile(
      * CameraFile positionally.
      */
     val handleCandidate: Long = 0L,
-    val dcfRoute: DcfAddressing.Route = DcfAddressing.Route.V1,
     /** Sub-index from the DCF video metadata. Zero selects the base file. */
     val segmentIndex: Int = 0,
 ) {
