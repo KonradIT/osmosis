@@ -209,23 +209,21 @@ object DcfRecords {
     }
 
     /**
-     * The older Osmo Actions' album list: `[u32 count][u32 totalBytes]`, then DJI's
+     * The Osmo Action 2/3 album list: `[u32 count][u32 totalBytes]`, then DJI's
      * `dji_list_info_descriptor` per file — an 18-byte prefix (FAT time at +0, size at +4, packed DCF
      * index at +8, duration at +12, fps and resolution codes at +14/+15, media type at +16) and an
-     * extension of the length at +17, a run of tagged fields. The Action 1 pads every extension to 47
-     * bytes (a fixed 65-byte record); [variableRecords] accepts the per-item lengths a newer layout
-     * can use. Every boundary is checked before any file is returned.
+     * extension of the length at +17, a run of tagged fields. Records vary in length with their
+     * extension. Every boundary is checked before any file is returned.
      *
      * Tag 10 carries the segment sub-index and the duration in ms; tag 13 a filename, which a camera
      * that lists by path supplies; tag 3 the favourite flag.
      */
-    fun decodeAction1(blob: ByteArray, variableRecords: Boolean = false): List<DcfRecord> {
+    fun decodeActionDescriptors(blob: ByteArray): List<DcfRecord> {
         if (blob.size < LIST_HEADER) return emptyList()
         val count = u32(blob, 0)
         val declared = u32(blob, 4)
         if (declared != blob.size.toLong()) return emptyList()
         if (count !in 1..((declared - LIST_HEADER) / 18)) return emptyList()
-        if (!variableRecords && LIST_HEADER + count * ACTION1_STRIDE != declared) return emptyList()
 
         val out = ArrayList<DcfRecord>()
         var off = LIST_HEADER
@@ -233,7 +231,6 @@ object DcfRecords {
             if (blob.size - off < 18) return emptyList()
             val next = off + 18 + u8(blob, off + 17)
             if (next > blob.size) return emptyList()
-            if (!variableRecords && next - off != ACTION1_STRIDE) return emptyList()
             val index = u32(blob, off + 8)
             if (!DcfIndex.isPlausible(index)) return emptyList()
             val type = u8(blob, off + 16)

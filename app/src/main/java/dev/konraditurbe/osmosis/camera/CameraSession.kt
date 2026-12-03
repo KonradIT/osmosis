@@ -1874,7 +1874,7 @@ class CameraSession(
     /** Media paths in a list body, or the declared count of a complete Action 2/3 descriptor list. */
     private fun listRecordCount(bytes: ByteArray): Int {
         val paths = countMediaPaths(bytes)
-        if (paths == 0 && legacyAlbum != null && DcfRecords.decodeAction1(bytes, variableRecords = true).isNotEmpty())
+        if (paths == 0 && legacyAlbum != null && DcfRecords.decodeActionDescriptors(bytes).isNotEmpty())
             return u32le(bytes, 0).toInt()
         return paths
     }
@@ -1947,7 +1947,7 @@ class CameraSession(
         // by packed index. The header is self-describing ([u32 count][u32 totalBytes] where totalBytes
         // covers itself), and a list that carries CompositePack paths is decoded as CompositePack.
         val dcf = if (legacyAlbum == null || countMediaPaths(bytes) > 0) emptyList()
-            else DcfRecords.decodeAction1(bytes, variableRecords = true)
+            else DcfRecords.decodeActionDescriptors(bytes)
         if (dcf.isNotEmpty()) {
             log("datalink: decoded ${dcf.size} DCF index records${storeTag(store)} (older Osmo Action)")
             dumpManifest(bytes)

@@ -60,7 +60,7 @@ class ActionDescriptorTest {
     @Test fun `v2 uses the supplied camera path when the descriptor includes one`() {
         val name = "DCIM/DJI_001/DJI_20260706163318_0120_D.MP4".toByteArray()
         val record = descriptor(3, byteArrayOf(13, name.size.toByte()) + name)
-        val file = DcfRecords.decodeAction1(page(record), variableRecords = true).single()
+        val file = DcfRecords.decodeActionDescriptors(page(record)).single()
             .toCameraFile(DcfAddressing.Route.V2)
         assertEquals("/v2?storage=0&path=${String(name)}", file.urlPath())
     }
@@ -68,9 +68,9 @@ class ActionDescriptorTest {
     @Test fun `malformed extension lengths reject the entire page`() {
         val first = descriptor(3, byteArrayOf())
         val truncated = descriptor(3, byteArrayOf(10, 1))
-        assertTrue(DcfRecords.decodeAction1(page(first, truncated), variableRecords = true).isEmpty())
+        assertTrue(DcfRecords.decodeActionDescriptors(page(first, truncated)).isEmpty())
         truncated[17] = 57
-        assertTrue(DcfRecords.decodeAction1(page(first, truncated), variableRecords = true).isEmpty())
+        assertTrue(DcfRecords.decodeActionDescriptors(page(first, truncated)).isEmpty())
     }
 
     @Test fun `Action 2 and 3 select their own Mimo URL format for indexed media`() {
