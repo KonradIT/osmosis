@@ -61,9 +61,8 @@ jobs:
   # The Osmo Action 1 build, from the tip of support-osmo-action-1 at the time of the release, as
   # app-release-action1.apk. Same key, so it installs over a stable build and back, but it keeps the
   # branch's own versionName and versionCode: Android refuses it over a stable build whose code is
-  # higher. Skipped for the branch's own tester tags (v1.5.1-action1.N), which already are that build.
+  # higher.
   action1:
-    if: ${{ !contains(github.ref_name, 'action') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout support-osmo-action-1 and submodules

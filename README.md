@@ -16,6 +16,9 @@ Works with the **DJI Osmo Nano**, **Osmo Pocket 3 / 4 and DJI Action 5 Pro / 6**
 
 **Drones:** offload over QuickTransfer is **verified working only on the DJI Mavic 3**. Work is ongoing to support more DJI airframes.
 
+> [!NOTE]
+> DJI Osmo Action 1 users: Download the `-action1.apk` version instead. The Action 1 uses different offload protocol than all the other cameras. The code lives in a specific branch, `support-osmo-action-1`.
+
 Read The Verge's review of an early version of the app:
 
 [![image](https://platform.theverge.com/wp-content/uploads/sites/2/2026/08/verge-osmo-pocket-4p-sean-hollister-1-5.jpg?quality=90&strip=all&w=500)](https://www.theverge.com/tech/981852/osmosis-app-download-dji-osmo-camera-video-mimo-replacement)
@@ -79,7 +82,7 @@ Not worth my time or money entertaining insane EU rules. So be it. No Play.
 | Osmo Pocket 3 | **Verified on hardware** |
 | Osmo Pocket 4 / 4 Pro | **Verified on hardware** |
 | Xtra Atto / Edge / Muse | Untested, should work |
-| Osmo Action 1 | _Started_ want this camera supported? raise an issue |
+| Osmo Action 1 | **Verified on hardware** - separate branch `support-osmo-action-1`, thanks to @qdt2k2 @matthewgrzegorczyk for continued testing |
 | Osmo Action 4 | **Verified on hardware**, thanks to Ave @aveao for helping flip this to verified in https://github.com/KonradIT/osmosis/pull/37 |
 | Osmo 360 | Unplanned (needs Mimo to render 360 content) |
 | Osmo Action 2/3 | _Started_ want this camera supported? raise an issue |
@@ -101,7 +104,6 @@ Actively trying to support, raise an issue if you have these cams and would like
 
 - Osmo Action 3
 - Osmo Action 2
-- Osmo Action (1)
 - DJI Neo 2.
 
 ## Debugging / supporting new cameras:
