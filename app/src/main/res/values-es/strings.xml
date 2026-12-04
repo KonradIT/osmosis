@@ -28,6 +28,11 @@
     <string name="bluetooth_off_message">Osmosis encuentra y se empareja con tu cámara por Bluetooth. Actívalo para buscar cámaras.</string>
     <string name="turn_on">Activar</string>
 
+    <!-- Unrecognized model dialog -->
+    <string name="unrecognized_model_title">Modelo no reconocido</string>
+    <string name="unrecognized_model_message">Osmosis no reconoce %1$s. Probará la configuración genérica de las cámaras DJI Osmo, con la que puede no conectar o no mostrar ningún archivo. No se admiten drones aparte del Mavic 3.\n\nSi no funciona, toca «Guardar logs» y abre un issue en GitHub para que se pueda añadir este modelo.</string>
+    <string name="connect_anyway">Conectar de todos modos</string>
+
     <!-- Pairing approval dialog -->
     <string name="pairing_approval_title">Confirma el emparejamiento en %1$s</string>
     <string name="pairing_approval_message">Aprueba el emparejamiento en la pantalla de la cámara.</string>

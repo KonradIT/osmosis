@@ -72,15 +72,12 @@ class CameraModelBrandTest {
     }
 
     @Test
-    fun `drones resolve as drones and pair with the DJI FLY token`() {
+    fun `the mavic 3 is the one drone and pairs with the DJI FLY token`() {
         val mavic = CameraModel.resolve(0x0070, "1001", Brand.DJI)
         assertEquals("Mavic 3", mavic.name)
         assertTrue(mavic.isDrone)
+        assertTrue(mavic.recognized)
         assertEquals("DJI FLY", mavic.pairingToken)
-
-        val neo = CameraModel.resolve(0x007e, "DJI-NEO2-168D", Brand.DJI)
-        assertTrue(neo.isDrone)
-        assertEquals("DJI FLY", neo.pairingToken)
     }
 
     @Test
@@ -97,15 +94,31 @@ class CameraModelBrandTest {
     }
 
     @Test
-    fun `an unknown model in the aircraft range gets drone defaults, not camera ones`() {
-        // A Mini 3 (or anything else we have not met) must not be handed the camera config: a drone
-        // releases WiFi credentials only for the "DJI FLY" token, so guessing "camera" fails before it
-        // reaches the network and the log says nothing useful.
-        val unknown = CameraModel.resolve(0x0075, "Mini 3", Brand.DJI)
-        assertTrue("treated as a drone", unknown.isDrone)
-        assertEquals("DJI FLY", unknown.pairingToken)
-        assertEquals(9003, unknown.datalinkPort)
-        assertFalse("and never claimed as verified", unknown.verified)
+    fun `no unknown id is guessed into the drone flow`() {
+        // The old aircraft-range guess sent an Action 6 on firmware 01.06.01.37 down the drone path.
+        // Unknown ids — aircraft included — get the camera defaults, flagged.
+        listOf(0x0075 to "Mini 3", 0x007e to "DJI-NEO2-168D", 0x00c3 to "Whatever").forEach { (id, name) ->
+            val m = CameraModel.resolve(id, name, Brand.DJI)
+            assertFalse("0x%04x is not a drone".format(id), m.isDrone)
+            assertEquals("osmo", m.pairingToken)
+            assertEquals(9004, m.datalinkPort)
+            assertFalse("0x%04x is unrecognized".format(id), m.recognized)
+            assertFalse(m.verified)
+        }
+    }
+
+    @Test
+    fun `an unknown id with a known name still resolves by name`() {
+        // The aircraft-range guess used to return before the name was ever read.
+        val m = CameraModel.resolve(0x0045, "OsmoAction6-cargo", Brand.DJI)
+        assertEquals("Osmo Action 6", m.name)
+        assertTrue(m.recognized)
+        assertFalse(m.isDrone)
+    }
+
+    @Test
+    fun `an unrecognized xtra stays unrecognized`() {
+        assertFalse(CameraModel.resolve(0x0099, "XtraSomething-1234", Brand.XTRA).recognized)
     }
 
     @Test
@@ -150,5 +163,6 @@ class CameraModelBrandTest {
         val unknown = CameraModel.resolve(0x0016, "Osmo Whatever", Brand.DJI)
         assertFalse(unknown.isDrone)
         assertEquals("osmo", unknown.pairingToken)
+        assertFalse("the fallback is a guess, so the user is warned", unknown.recognized)
     }
 }

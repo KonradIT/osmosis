@@ -27,6 +27,11 @@
     <string name="bluetooth_off_message">Osmosis 通过蓝牙查找并配对相机。请开启蓝牙以扫描相机。</string>
     <string name="turn_on">开启</string>
 
+    <!-- Unrecognized model dialog -->
+    <string name="unrecognized_model_title">无法识别的型号</string>
+    <string name="unrecognized_model_message">Osmosis 无法识别 %1$s。将尝试 DJI Osmo 相机的通用设置，可能无法连接或列出媒体。除 Mavic 3 外不支持其他无人机。\n\n如果无法使用，请点击「保存日志」并在 GitHub 上提交 issue，以便添加此型号。</string>
+    <string name="connect_anyway">仍然连接</string>
+
     <!-- Pairing approval dialog -->
     <string name="pairing_approval_title">在 %1$s 上确认配对</string>
     <string name="pairing_approval_message">请在相机屏幕上批准配对。</string>

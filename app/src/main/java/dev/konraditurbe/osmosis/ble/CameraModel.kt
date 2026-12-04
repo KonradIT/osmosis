@@ -1,14 +1,15 @@
 package dev.konraditurbe.osmosis.ble
 
 /**
- * Per-model camera capabilities, keyed on the BLE manufacturer model id (payload bytes [0:1], LE).
+ * Per-model camera capabilities, keyed on the BLE manufacturer model id (payload byte 0, see BleAdvert).
  *
  * Only the datalink UDP port and WiFi security actually vary across the Osmo line — pairing (the
  * "osmo" PIN), the `/v2` HTTP media API, and DJI_/CAM_ file naming are shared. Cells marked
  * [verified] were confirmed on real hardware: **Nano, Action 4, Action 5 Pro, Action 6 and Pocket 3** all
  * browse + download on 9004 (tester-confirmed). Everything else falls back to the most common config
- * (9004 + TCP-7001 poke + WPA2) so an unrecognized DJI Osmo is still *attempted* rather than refused.
- * Still open: the 360 (parked — 360-format files need Mimo anyway).
+ * (9004 + TCP-7001 poke + WPA2) so an unrecognized DJI Osmo is still *attempted* rather than refused —
+ * after a warning, since that fallback is a guess. Still open: the 360 (parked — 360-format files need
+ * Mimo anyway).
  */
 data class CameraModel(
     val name: String,
@@ -37,6 +38,8 @@ data class CameraModel(
     // Action 1 through 6, the Pocket 3, 4 and 4 Pro, and their Xtra rebadges, which inherit it from the
     // DJI twin in resolve(). Not the Nano (so not the Atto either), the 360 or the drones.
     val livestream: Boolean = false,
+    // False only on the generic fallback: neither the advert id nor the name matched a known model.
+    val recognized: Boolean = true,
 ) {
     /** The SetPairingPIN token this device expects: a drone only releases WiFi creds to "DJI FLY". */
     val pairingToken: String get() = if (isDrone) "DJI FLY" else "osmo"
@@ -53,10 +56,9 @@ data class CameraModel(
         else copy(datalinkPort = 9004, tcpPoke = true, verified = false)
 
     companion object {
-        val DEFAULT = CameraModel("DJI Osmo camera")
+        val DEFAULT = CameraModel("DJI Osmo camera", recognized = false)
         const val ID_OSMO_NANO = 0x0019
         const val ID_MAVIC_3 = 0x0070  // drone (confirmed on hardware, mfr 7000…)
-        const val ID_NEO_2 = 0x007e    // drone (tester scan, mfr 7e00…)
 
         /** [djiStreamType] for any model whose RTMP frames are djictl's default layout. */
         const val DJI_TYPE_NONE = 0
@@ -118,10 +120,10 @@ data class CameraModel(
             // need, before which the aircraft answers nothing at all.
             //
             // The Mavic 3 is verified end-to-end on hardware: pair, creds, AP, the full paged library
-            // with thumbnails, preview and download. The Neo 2 is a tester scan only — never offloaded,
-            // port unconfirmed, sharing the drone default until someone tests one.
+            // with thumbnails, preview and download. It is the ONLY id that takes the drone flow —
+            // nothing reaches it by fallback. An id guessed into the drone flow is how an Action 6 on
+            // new firmware was handed "DJI FLY" pairing and a udp/9003 datalink.
             ID_MAVIC_3 to CameraModel("Mavic 3", datalinkPort = 9003, tcpPoke = false, isDrone = true, verified = true),
-            ID_NEO_2 to CameraModel("DJI Neo 2", datalinkPort = 9003, tcpPoke = false, isDrone = true),
         )
 
         /**
@@ -162,30 +164,12 @@ data class CameraModel(
         }
 
         /**
-         * Model ids at or above this are treated as aircraft when we don't recognise them.
-         *
-         * A **guess**, and flagged as one: every camera we have ever seen sits in `0x10`–`0x21`, and
-         * both drones we have seen sit at `0x70` and `0x7e`. It exists because the fallback has to pick
-         * *something*, and picking "camera" for an aircraft fails at the very first step — a drone
-         * releases its WiFi credentials only for the `DJI FLY` pairing token, so an unknown drone
-         * treated as a camera never even gets on its network, and the log says nothing more useful than
-         * "no credentials". Guessing "drone" for an unknown id in this range at least gets far enough
-         * to be diagnosable.
-         *
-         * The scan logs the raw manufacturer bytes for every hit, so an unrecognised model can be
-         * pinned properly from a single log line and added to [BY_ID].
+         * An unknown id falls through to the name, then to the camera defaults marked unrecognized —
+         * never to the drone flow. The scan logs the raw manufacturer bytes for every hit, so an
+         * unrecognised model can be pinned properly from a single log line and added to [BY_ID].
          */
-        private const val DRONE_ID_FLOOR = 0x0040
-
         private fun byIdOrName(modelId: Int?, name: String?): CameraModel {
             BY_ID[modelId]?.let { return it }
-            // An unknown id in the aircraft range: take the drone defaults rather than the camera ones.
-            if (modelId != null && modelId >= DRONE_ID_FLOOR) {
-                return CameraModel(
-                    name = name?.takeIf { it.isNotBlank() }?.let { "DJI drone ($it)" } ?: "DJI drone",
-                    datalinkPort = 9003, tcpPoke = false, isDrone = true, verified = false,
-                )
-            }
             val n = name?.lowercase()?.replace(" ", "").orEmpty()
             // Xtra product names map to their DJI twin (Atto=Nano, Edge=Action 4, Edge Pro=Action 5
             // Pro, Muse=Pocket 3). Matters for the mfr-data-less units (Pocket 3 / Muse) that only
