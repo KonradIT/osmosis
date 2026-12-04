@@ -35,6 +35,7 @@ class CameraModelBrandTest {
         assertFalse(xtra.tcpPoke)
         assertTrue(xtra.verified)
         assertTrue(xtra.fastOffload)
+        assertFalse(xtra.dockSd)
         assertTrue(xtra.controlPlayback)
 
         // Genuine DJI: DJI-standard config, now tester-confirmed on real hardware.
@@ -66,8 +67,11 @@ class CameraModelBrandTest {
         assertTrue(nano.tcpPoke)
         assertTrue(nano.verified)
         assertTrue(nano.fastOffload)
+        assertTrue(nano.dockSd)
         assertFalse(nano.controlPlayback)
-        assertFalse(CameraModel.resolve(0x0019, "XtraAtto-C2D8", Brand.XTRA).fastOffload)
+        val atto = CameraModel.resolve(0x0019, "XtraAtto-C2D8", Brand.XTRA)
+        assertFalse(atto.fastOffload)
+        assertFalse(atto.dockSd)
     }
 
     @Test

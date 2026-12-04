@@ -76,6 +76,16 @@ class ManifestRobustnessTest {
         }
     }
 
+    @Test
+    fun `a complete retry is checked separately from the earlier answer on the same counter`() {
+        val camera = session(9004)
+        val earlier = raw("nano_45.bin")
+        val retried = raw("xtra_13.bin")
+        assertTrue(camera.hasCompleteList(earlier + retried, ctr = 2, from = earlier.size))
+        val partial = retried.copyOfRange(retried.size - 1000, retried.size)
+        assertFalse(camera.hasCompleteList(earlier + partial, ctr = 2, from = earlier.size))
+    }
+
     /** The Nano decode still works end to end; nano_45.bin predates favouriting, so none are starred. */
     @Test
     fun `nano decode is unaffected`() {

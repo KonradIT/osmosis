@@ -22,6 +22,15 @@ import org.junit.Test
  */
 class PaginationTest {
 
+    @Test
+    fun `fast Nano lists internal storage first and keeps each store selector`() {
+        val sd = CameraSession.StoreQuery(1, 0x00000001)
+        val internal = CameraSession.StoreQuery(2, 0x40000001)
+        assertEquals(internal to sd, CameraSession({}, fastOffload = true, dockSd = true).newestPageQueries())
+        assertEquals(sd to internal, CameraSession({}, dockSd = true).newestPageQueries())
+        assertEquals(sd to internal, CameraSession({}, fastOffload = true).newestPageQueries())
+    }
+
     private val dl = CameraSession({}, 9004, true)
 
     /** The count in every list request; not readable from here, so the literal is repeated. */

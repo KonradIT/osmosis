@@ -1503,6 +1503,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener {
                             else CameraSession(::logLine, m.datalinkPort, m.tcpPoke,
                                 fastOffload = timing?.fast == true && m.datalinkPort == model.datalinkPort,
                                 controlPlayback = m.controlPlayback,
+                                dockSd = m.dockSd,
                                 onConnectStage = { stage -> timing?.mark(stage) })
                         c.onStatus = { s -> main.post { onCameraStatus(s) } }
                         c.onFetchProgress = { fp -> setConnectProgress(60 + fp * 38 / 100) } // 60→98

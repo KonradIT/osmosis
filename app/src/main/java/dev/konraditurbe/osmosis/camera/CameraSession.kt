@@ -28,6 +28,7 @@ class CameraSession(
     tcpPoke: Boolean = true,
     private val fastOffload: Boolean = false,
     private val controlPlayback: Boolean = false,
+    private val dockSd: Boolean = false,
     private val onConnectStage: ((String) -> Unit)? = null,
 ) : DumlSession(log, port, tcpPoke, isDrone = false) {
 
@@ -416,18 +417,25 @@ class CameraSession(
     private fun holdPlayback() =
         sendDuml(0x00, 0x88, APP_PRESENCE, receiverType = 0x08, receiverId = 1)
 
-    /**
-     * The fast initial load: SD query, release of its transfer, internal query, for the newest ~45
-     * files of each store. Older pages are lazy — the grid's infinite scroll calls [fetchNextPage].
-     */
+    internal data class StoreQuery(val counter: Int, val cursor: Long)
+
+    private val fastDockSd get() = fastOffload && dockSd
+
+    internal fun newestPageQueries(): Pair<StoreQuery, StoreQuery> {
+        val sd = StoreQuery(SD_QUERY_CTR, NEWEST_SD)
+        val internal = StoreQuery(INTERNAL_QUERY_CTR, NEWEST_INTERNAL)
+        // Mimo lists internal first for OW001. This also gives the dock time to mount.
+        return if (fastDockSd) internal to sd else sd to internal
+    }
+
+    /** Fetch the newest page from each store. Older pages load on scroll. */
     private fun queryNewestPage(): List<CameraFile> {
-        // Byte-identical to the proven newest-page blob (PaginationTest pins it); built through listCmd
-        // so a debug page size reaches the first page too.
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, NEWEST_SD), receiverType = 0x01, receiverId = 0)
+        val (first, second) = newestPageQueries()
         val blob = java.io.ByteArrayOutputStream()
         storeEnded.clear(); unansweredPages = 0
+        if (fastDockSd) log("datalink: listing Nano internal storage before dock SD")
         onConnectStage?.invoke("first_page_requested")
-        collectPage(blob, NEWEST_INTERNAL, batches = 15, sdHold = true, internalHold = true, fast = fastOffload) { batch, count, changed ->
+        collectPage(blob, first, second, batches = 15, firstHold = true, secondHold = true, fast = fastOffload) { batch, count, changed ->
             holdPlayback()
             if (changed) log("datalink: $count files (batch $batch)")
             onFetchProgress?.invoke((55 + batch * 6).coerceAtMost(95))
@@ -435,53 +443,56 @@ class CameraSession(
         return collectStores(retrySdIfNotReady(blob))
     }
 
-    /**
-     * Collect one two-store page into [blob], batch-paced (first load, fresh-session page). The SD
-     * query is already out. Its transfer is released once its answer is in, then the internal store is
-     * asked with [internalCursor] and its transfer run the same way; the page is over when that one is
-     * released. With stores that answer at once: SD release on batch 1, internal query on batch 2,
-     * internal release and the end of the page on batch 3, as it always was.
-     */
+    /** Collect both stores, releasing the first transfer before sending the second query. */
     private fun collectPage(
-        blob: java.io.ByteArrayOutputStream, internalCursor: Long, batches: Int,
-        sdHold: Boolean, internalHold: Boolean, fast: Boolean = false,
+        blob: java.io.ByteArrayOutputStream, first: StoreQuery, second: StoreQuery, batches: Int,
+        firstHold: Boolean, secondHold: Boolean, fast: Boolean = false,
         perBatch: (batch: Int, count: Int, changed: Boolean) -> Unit = { _, _, _ -> },
     ) {
-        val sd = transferByBatch(SD_QUERY_CTR, sdHold)
-        val internal = transferByBatch(INTERNAL_QUERY_CTR, internalHold)
-        var internalAskedAt = -1
-        var internalFrom = 0
+        val firstTransfer = transferByBatch(first.counter, firstHold)
+        val secondTransfer = transferByBatch(second.counter, secondHold)
+        sendListQuery(first)
+        var secondAskedAt = -1
+        var secondFrom = 0
         var lastCount = -1
         for (batch in 0 until batches) {
-            val complete = if (fast && (!sd.released || internalAskedAt >= 0)) {
-                if (!sd.released) receiveListBatch(blob, SD_QUERY_CTR, 0)
-                else receiveListBatch(blob, INTERNAL_QUERY_CTR, internalFrom)
-            } else {
-                for (r in recvAll(800)) blob.write(r)
-                sendAck()
-                false
+            val complete = when {
+                fast && !firstTransfer.released -> receiveListBatch(blob, first.counter)
+                fast && secondAskedAt >= 0 -> receiveListBatch(blob, second.counter, secondFrom)
+                else -> {
+                    for (r in recvAll(800)) blob.write(r)
+                    sendAck()
+                    false
+                }
             }
             val raw = blob.toByteArray()
             val count = distinctPaths(blob)
             perBatch(batch, count, count != lastCount)
             lastCount = count
-            if (!sd.released) {
-                stepTransfer(sd, if (complete) maxOf(batch, 1) else batch, raw)
-                if (!fast || !sd.released) continue
+            if (!firstTransfer.released) {
+                stepTransfer(firstTransfer, if (complete) maxOf(batch, 1) else batch, raw)
+                if (!fast || !firstTransfer.released) continue
             }
-            if (internalAskedAt < 0) {
-                sendDuml(0x00, 0x26, listCmd(INTERNAL_QUERY_CTR, internalCursor), receiverType = 0x01, receiverId = 0)
-                internalAskedAt = batch
-                internalFrom = raw.size
-            } else if (stepTransfer(internal, batch - internalAskedAt, raw, internalFrom)) break
+            if (secondAskedAt < 0) {
+                sendListQuery(second)
+                secondAskedAt = batch
+                secondFrom = raw.size
+            } else {
+                val elapsedBatches = batch - secondAskedAt
+                val step = if (complete && fastDockSd) maxOf(elapsedBatches, 1) else elapsedBatches
+                if (stepTransfer(secondTransfer, step, raw, secondFrom)) break
+            }
         }
     }
 
+    private fun sendListQuery(query: StoreQuery) =
+        sendDuml(0x00, 0x26, listCmd(query.counter, query.cursor), receiverType = 0x01, receiverId = 0)
+
     /** Keep the existing batch deadline for slow or empty replies. ACK sooner while data streams. */
-    private fun receiveListBatch(blob: java.io.ByteArrayOutputStream, ctr: Int, from: Int): Boolean {
+    private fun receiveListBatch(blob: java.io.ByteArrayOutputStream, ctr: Int, from: Int = 0, windowMs: Long = 800): Boolean {
         repeat(4) {
             var complete = false
-            tx.recvUntil(200) { packet ->
+            tx.recvUntil(windowMs / 4) { packet ->
                 blob.write(packet)
                 // A final data chunk can close the batch. A control/state frame cannot.
                 complete = scanFrames(packet).any { (set, id, p) ->
@@ -504,6 +515,7 @@ class CameraSession(
     internal fun hasCompleteList(raw: ByteArray, ctr: Int, from: Int = 0): Boolean {
         var next = 0
         var last = false
+        val body = java.io.ByteArrayOutputStream()
         val packets = if (from == 0) raw else raw.copyOfRange(from, raw.size)
         for ((set, id, p) in scanFrames(packets)) {
             if (set != 0x00 || id != 0x27 || p.size <= 10 || p[0].toInt() != 0x4A ||
@@ -511,12 +523,12 @@ class CameraSession(
             val index = (p[6].toInt() and 0xFF) or ((p[7].toInt() and 0xFF) shl 8)
             if (index != next++ || last) return false
             last = p[3].toInt() and 0x10 != 0
+            body.write(p, 10, p.size - 10)
         }
-        if (!last) return false
-        val body = manifestBytes(raw, requestCtr = ctr)
-        if (body.size < 4) return false
-        val declared = u32le(body, 0)
-        return declared in 1..COUNT_MAX.toLong() && countMediaPaths(body).toLong() == declared
+        if (!last || body.size() < 4) return false
+        val bytes = body.toByteArray()
+        val declared = u32le(bytes, 0)
+        return declared in 1..COUNT_MAX.toLong() && countMediaPaths(bytes).toLong() == declared
     }
 
     /** A store's transfer for the batch-paced paths (~800 ms a step). */
@@ -538,7 +550,7 @@ class CameraSession(
      */
     private fun stepTransfer(t: ListTransfer, step: Int, raw: ByteArray, from: Int = 0): Boolean {
         val name = if (t.ctr == SD_QUERY_CTR) "SD" else "internal"
-        val bytes = manifestBytes(raw, requestCtr = t.ctr)
+        val bytes = manifestBytes(raw, requestCtr = t.ctr, from = from)
         val records = countMediaPaths(bytes)
         var answer = answerState(raw, t.ctr, from)
         // Where the body writes a count, every declared record being in settles it, flag or no flag.
@@ -602,17 +614,26 @@ class CameraSession(
         val first = blob.toByteArray()
         if (manifestBytes(first, requestCtr = SD_QUERY_CTR).isNotEmpty()) return first
         log("datalink: SD store answered empty — re-asking once (it may not have been mounted yet)")
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, NEWEST_SD), receiverType = 0x01, receiverId = 0)
+        val started = System.nanoTime()
+        sendListQuery(StoreQuery(SD_QUERY_CTR, NEWEST_SD))
         val sd = transferByBatch(SD_QUERY_CTR)
         for (batch in 0 until 6) {
-            for (r in recvAll(700)) blob.write(r); sendAck()
+            val complete = if (fastDockSd) {
+                receiveListBatch(blob, SD_QUERY_CTR, from = first.size, windowMs = 700)
+            } else {
+                for (r in recvAll(700)) blob.write(r)
+                sendAck()
+                false
+            }
             holdPlayback()
-            // Judge this query by its own frames: the blob still holds the first, empty answer.
-            if (!sd.released) stepTransfer(sd, batch, blob.toByteArray(), from = first.size)
+            // This reply can reuse the same counter. Only the retry's frames can complete it.
+            if (!sd.released) stepTransfer(sd, if (complete) maxOf(batch, 1) else batch, blob.toByteArray(), from = first.size)
+            if (complete || !tx.isOpen) break
         }
         val again = blob.toByteArray()
-        val n = countMediaPaths(manifestBytes(again, requestCtr = SD_QUERY_CTR))
-        log("datalink: SD retry -> $n record(s)")
+        val n = countMediaPaths(manifestBytes(again, requestCtr = SD_QUERY_CTR, from = first.size))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        log("datalink: SD retry -> $n record(s) in $elapsedMs ms")
         return again
     }
 
@@ -688,8 +709,8 @@ class CameraSession(
         sendDuml(0x02, 0x0c, hex("01010001"), receiverType = 0x01, receiverId = 0)     // enter playback
         for (b in 0 until 2) { recvAll(250); sendAck() }
         val blob = java.io.ByteArrayOutputStream()
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, sdCursor), receiverType = 0x01, receiverId = 0)
-        collectPage(blob, internalCursor, batches = 14, sdHold = holds(SD_STORE), internalHold = holds(INTERNAL_STORE))
+        collectPage(blob, StoreQuery(SD_QUERY_CTR, sdCursor), StoreQuery(INTERNAL_QUERY_CTR, internalCursor),
+            batches = 14, firstHold = holds(SD_STORE), secondHold = holds(INTERNAL_STORE))
         val page = collectStores(blob.toByteArray())
         // A store that went unanswered keeps the page open for another pull. Twice in a row and it is
         // given up on, so a store that will never answer cannot keep the spinner armed for ever.
@@ -1679,7 +1700,7 @@ class CameraSession(
      * we decode it. Walks the whole blob (not per-datagram) so a frame split across two UDP packets is
      * still reassembled.
      */
-    private fun manifestBytes(raw: ByteArray, requestCtr: Int? = null): ByteArray {
+    private fun manifestBytes(raw: ByteArray, requestCtr: Int? = null, from: Int = 0): ByteArray {
         // The file list streams back as DUML data frames (cmd 0x00/0x27) whose payload is
         //   [10-byte sub-header][chunk]:  4A 01 .. .. <seq:u16le @6> 00 00, then the chunk bytes.
         // byte1==0x01 marks a data chunk; the control frames (4A 04.. start / 4A 03.. end) are 10
@@ -1689,7 +1710,7 @@ class CameraSession(
         // (e.g. "DCIM/DJI_" + "J….001/…") and silently drops from the grid. Concatenate in arrival
         // order (not seq-sorted): on multi-page lists the seq counter restarts per page.
         val out = java.io.ByteArrayOutputStream()
-        var i = 0
+        var i = from
         while (i + 13 <= raw.size) {
             if ((raw[i].toInt() and 0xFF) != 0x55) { i++; continue }
             val len = ((raw[i + 1].toInt() and 0xFF) or ((raw[i + 2].toInt() and 0xFF) shl 8)) and 0x3FF
@@ -1706,9 +1727,9 @@ class CameraSession(
             // Sub-header byte 4 echoes the counter from the request that asked for this chunk (our
             // requests put it at the same offset). That is what lets one blob be split back into the
             // per-store answers it actually contains — see [collectStores].
-            val ctrOk = requestCtr == null || (raw[plStart + 4].toInt() and 0xFF) == requestCtr
-            if (cmdSet == 0x00 && cmdId == 0x27 && ctrOk &&
-                plLen > 10 && (raw[plStart].toInt() and 0xFF) == 0x4A && (raw[plStart + 1].toInt() and 0xFF) == 0x01
+            if (cmdSet == 0x00 && cmdId == 0x27 && plLen > 10 &&
+                (requestCtr == null || (raw[plStart + 4].toInt() and 0xFF) == requestCtr) &&
+                (raw[plStart].toInt() and 0xFF) == 0x4A && (raw[plStart + 1].toInt() and 0xFF) == 0x01
             ) out.write(raw, plStart + 10, plLen - 10) // drop the 10-byte sub-header, keep the chunk
             i += len
         }
