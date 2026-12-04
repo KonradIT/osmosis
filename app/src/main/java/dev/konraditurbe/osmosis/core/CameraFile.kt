@@ -1,5 +1,6 @@
 package dev.konraditurbe.osmosis.core
 
+import dev.konraditurbe.osmosis.dcf.DcfAddressing
 import dev.konraditurbe.osmosis.dcf.DcfIndex
 
 /**
@@ -110,9 +111,20 @@ data class CameraFile(
      * CameraFile positionally.
      */
     val handleCandidate: Long = 0L,
+    /** The HTTP route an older Osmo Action serves this indexed record on. See [DcfAddressing]. */
+    val dcfRoute: DcfAddressing.Route = DcfAddressing.Route.V1,
+    /** Sub-index from the DCF video metadata. Zero selects the base file. */
+    val segmentIndex: Int = 0,
 ) {
     /** DCF-index-addressed media, fetched over `/v1` rather than by path over `/v2`. */
     val isIndexed: Boolean get() = fileIndex != 0L
+
+    /** Action DCF descriptors carry a file type. Multiple segments can share one command index. */
+    val isActionDcf: Boolean get() = isIndexed && mediaType >= 0
+
+    /** Stable across pagination and HTTP route changes. Action 2 can repeat filenames across mounts. */
+    val mediaKey: String
+        get() = if (isActionDcf) "action:$storage:$fileIndex:$segmentIndex:$mediaType" else path
 
     /**
      * The value a delete/favourite command addresses this file by: a path camera's manifest [handle],
@@ -120,7 +132,11 @@ data class CameraFile(
      * payload slot — only the number in it differs — so the UI treats them uniformly. 0 when neither
      * exists: a Pocket 3 still with no marker, which stays non-deletable.
      */
-    val opHandle: Long get() = if (handle != 0L) handle else if (isIndexed) fileIndex else 0L
+    val opHandle: Long get() = when {
+        handle != 0L -> handle
+        isIndexed && !isActionDcf -> fileIndex
+        else -> 0L
+    }
 
     /**
      * Deletable when it has an address the delete command can name and nothing disqualifies it. For a
@@ -156,7 +172,7 @@ data class CameraFile(
     /** 3-digit burst/interval sub-index (`…_0286_D_001.JPG` → 1), or 0 if this isn't a group frame. */
     val subIndex: Int get() = Regex("""_(\d{3})\.\w+$""").find(name)?.groupValues?.get(1)?.toIntOrNull() ?: 0
     /** The shared name-prefix that groups burst/interval frames (everything before `_NNN.ext`), or null. */
-    val groupKey: String? get() = Regex("""^(.+)_\d{3}\.\w+$""").find(name)?.groupValues?.get(1)
+    val groupKey: String? get() = if (isIndexed) null else Regex("""^(.+)_\d{3}\.\w+$""").find(name)?.groupValues?.get(1)
     /** A burst/interval frame — its name carries a `_NNN` sub-index. The manifest lists ONLY the group's
      *  first frame (`…_0286_D_001.JPG`) and standalone photos have no suffix, so this is the reliable
      *  burst signal (→ the 🎞️ badge). The other frames aren't in the manifest — the viewer enumerates
@@ -193,6 +209,7 @@ data class CameraFile(
      * deletable). See ROADMAP #19 / MEDIA_PROTOCOL §19.
      */
     fun sidecarCandidate(): CameraFile? {
+        if (isIndexed) return null
         val kind = when (ext) {
             "JPG", "JPEG" -> "DNG"
             "MP4", "MOV" -> "WAV"
@@ -212,4 +229,13 @@ data class CameraFile(
          */
         const val EXIF_THUMB = "exif:"
     }
+}
+
+/** File signatures an HTTP original download is checked against. */
+internal fun CameraFile.matchesOriginalPrefix(bytes: ByteArray): Boolean = when {
+    isVideo && bytes.size >= 8 -> String(bytes, 4, 4, Charsets.US_ASCII) in setOf("ftyp", "moov", "mdat", "wide")
+    ext == "JPG" && bytes.size >= 3 -> bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte() && bytes[2] == 0xff.toByte()
+    ext == "DNG" && bytes.size >= 4 -> bytes.copyOf(4).contentEquals(byteArrayOf(73, 73, 42, 0)) ||
+        bytes.copyOf(4).contentEquals(byteArrayOf(77, 77, 0, 42))
+    else -> false
 }

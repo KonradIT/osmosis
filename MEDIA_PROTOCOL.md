@@ -1232,6 +1232,7 @@ GET /v1?file_index=<u32>&file_subtype=<S>&file_seg_subindex=<G>
 
 - All three parameters are required; a missing one closes the connection.
 - `file_seg_subindex` selects a part of a segmented recording (`0` = whole file). It is a per-file value from the record, not a constant.
+- Mimo 2.10.9 selects indexed HTTP `/v1` for the Osmo Action 2 and path-based HTTP `/v2` (`?storage=&path=`) for the Action 3. Both list their album over the datalink as DCF descriptors (`dji_list_info_descriptor`: an 18-byte prefix plus a tagged extension). `(unconfirmed on hardware)`
 - A missing file closes the connection with no response (no 404). Every URL other than `/v1` / `/v2` does the same.
 - The URL carries no extension; the server probes `.JPG .jpg .MP4 .mp4 .MOV .mov .DNG .dng` for ORIGIN and `.LRF/.lrf`, `.THM/.thm`, `.SCR/.scr` for the rest.
 

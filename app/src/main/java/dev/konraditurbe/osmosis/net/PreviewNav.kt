@@ -14,9 +14,9 @@ import dev.konraditurbe.osmosis.core.TrimRange
  */
 object PreviewNav {
     @Volatile var items: List<CameraFile> = emptyList()
-    @Volatile var isQueued: ((path: String) -> Boolean)? = null
-    @Volatile var trimFor: ((path: String) -> TrimRange?)? = null
-    @Volatile var setQueued: ((path: String, queued: Boolean, trim: TrimRange?, member: CameraFile?) -> Unit)? = null
+    @Volatile var isQueued: ((key: String) -> Boolean)? = null
+    @Volatile var trimFor: ((key: String) -> TrimRange?)? = null
+    @Volatile var setQueued: ((key: String, queued: Boolean, trim: TrimRange?, member: CameraFile?) -> Unit)? = null
 
     fun clear() { items = emptyList(); isQueued = null; trimFor = null; setQueued = null }
 }

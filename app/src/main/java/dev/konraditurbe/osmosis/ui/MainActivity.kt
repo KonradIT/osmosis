@@ -158,9 +158,8 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
     ) { result ->
         val data = result.data ?: return@registerForActivityResult
         val ad = adapter ?: return@registerForActivityResult
-        // Cells are identified by their (lead) path — stable across filtering/pagination.
-        val leadPath = data.getStringExtra(MediaPreviewActivity.EXTRA_PATH) ?: return@registerForActivityResult
-        val f = ad.fileForPath(leadPath) ?: return@registerForActivityResult
+        val leadKey = data.getStringExtra(MediaPreviewActivity.EXTRA_PATH) ?: return@registerForActivityResult
+        val f = ad.fileForKey(leadKey) ?: return@registerForActivityResult
         val queued = data.getBooleanExtra(MediaPreviewActivity.EXTRA_QUEUED, false)
         val s = data.getLongExtra(MediaPreviewActivity.EXTRA_TRIM_START, -1L)
         val e = data.getLongExtra(MediaPreviewActivity.EXTRA_TRIM_END, -1L)
@@ -170,7 +169,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         val member = selPath?.let {
             f.copy(path = it, thumbPath = data.getStringExtra(MediaPreviewActivity.EXTRA_GROUP_SEL_THUMB) ?: f.thumbPath)
         }
-        ad.setQueuedByPath(leadPath, queued, if (s >= 0 && e > s) TrimRange(s, e) else null, member)
+        ad.setQueued(leadKey, queued, if (s >= 0 && e > s) TrimRange(s, e) else null, member)
         // Favorite lives on the grid long-press now (see onGridLongPress), not the preview — the preview
         // no longer touches the datalink, so it can't perturb the browse keep-alive.
     }
@@ -1403,7 +1402,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                         // This is the only place in the app that decides which of the two it is.
                         val c: MediaSession =
                             if (m.isDrone) DroneSession(::logLine, m.datalinkPort, bleDroneSerial)
-                            else CameraSession(::logLine, m.datalinkPort, m.tcpPoke)
+                            else CameraSession(::logLine, m.datalinkPort, m.tcpPoke, legacyAlbum = m.legacyAlbum)
                         c.onStatus = { s -> main.post { onCameraStatus(s) } }
                         c.onFetchProgress = { fp -> setConnectProgress(60 + fp * 38 / 100) } // 60→98
                         // Publish before the fetch, not after: fetchFileList owns the next 10-20 s and
@@ -1541,7 +1540,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         statusPill.render(pillName(), getString(R.string.connected_wifi), currentStatus, showPower = isNano())
         applyOrientationChrome()   // hide the pill if we're (re)entering the grid in landscape
         if (!preserveFilters) resetGalleryChips()      // a fresh camera list starts unfiltered
-        if (files.isEmpty()) {
+        if (files.isEmpty() && datalink?.moreAvailable != true) {
             // Clear the grid before returning. The pill above has already been repainted with the
             // new camera's name, so leaving the previous camera's adapter in place shows one camera's
             // files under another camera's header — which reads as "this camera holds those videos".
@@ -1581,9 +1580,9 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         adapter = ad
         ad.onQueueChanged = { updateDownloadFab() }
         // Bridge the live queue into the preview so swiping between items toggles it directly (see PreviewNav).
-        dev.konraditurbe.osmosis.net.PreviewNav.isQueued = { p -> ad.isQueuedPath(p) }
-        dev.konraditurbe.osmosis.net.PreviewNav.trimFor = { p -> ad.trimForPath(p) }
-        dev.konraditurbe.osmosis.net.PreviewNav.setQueued = { p, q, t, m -> ad.setQueuedByPath(p, q, t, m) }
+        dev.konraditurbe.osmosis.net.PreviewNav.isQueued = ad::isQueued
+        dev.konraditurbe.osmosis.net.PreviewNav.trimFor = ad::trimFor
+        dev.konraditurbe.osmosis.net.PreviewNav.setQueued = ad::setQueued
         val lm = GridLayoutManager(this, gridCols)
         // Reads the mutable gridCols so rotation can re-span without rebuilding the adapter (see
         // onConfigurationChanged) — headers span the full row at whatever the current column count is.
@@ -1814,6 +1813,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                 findViewById<View>(R.id.loadMoreSpinner)?.animate()?.alpha(0f)?.setDuration(180)
                     ?.withEndAction { findViewById<View>(R.id.loadMoreSpinner)?.visibility = View.GONE }?.start()
                 if (more.isNotEmpty()) logLine("Loaded ${more.size} older (${adapter?.totalFiles() ?: 0} total)")
+                else if (dl.moreAvailable) logLine("No files added on this page. More pages are available.")
                 else logLine("No more media to load.")
                 loadingMore = false
                 if (pageAuto && dl.moreAvailable) main.postDelayed({ loadMorePages() }, 400)
@@ -1867,10 +1867,12 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
     private fun launchPreview(f: CameraFile, group: List<CameraFile>) {
         val ad = adapter ?: return
         // Hand the preview the current filtered list + the tapped item's index so it can swipe prev/next.
-        dev.konraditurbe.osmosis.net.PreviewNav.items = ad.visibleFiles()
-        val startIndex = ad.visibleIndexOf(f.path)
+        val camera = datalink as? CameraSession
+        dev.konraditurbe.osmosis.net.PreviewNav.items = ad.visibleFiles().map { camera?.withVerifiedRoute(it) ?: it }
+        val startIndex = ad.visibleIndexOf(f.mediaKey)
         previewLauncher.launch(MediaPreviewActivity.intent(
-            this, "192.168.2.1", f, startIndex, ad.isQueuedPath(f.path), ad.trimForPath(f.path), group))
+            this, "192.168.2.1", camera?.withVerifiedRoute(f) ?: f, startIndex,
+            ad.isQueued(f.mediaKey), ad.trimFor(f.mediaKey), group))
     }
 
     /**
@@ -1902,11 +1904,11 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         if (favHandle == 0L) { toast(getString(R.string.favorite_no_handle, f.name)); return }
         // Optimistic badge only — the camera's manifest is the single source of truth for star state, so a
         // reload shows whatever the camera reports (the Xtra reports none; that's fine, we don't fake it).
-        adapter?.setStarredByPath(f.path, on)
+        adapter?.setStarred(f.mediaKey, on)
         toast(getString(if (on) R.string.favoriting else R.string.unfavoriting, f.name))
         cmdExec.execute {
             val ok = runCatching { dl.setFavorite(favHandle, on) }.getOrDefault(false)
-            if (!ok) main.post { adapter?.setStarredByPath(f.path, !on); toast(getString(R.string.favorite_failed)) }
+            if (!ok) main.post { adapter?.setStarred(f.mediaKey, !on); toast(getString(R.string.favorite_failed)) }
         }
     }
 
@@ -1927,7 +1929,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                             0 -> {
                                 logLine("DELETE OK (status 0x0000): ${f.name}")
                                 toast(getString(R.string.deleted, f.name))
-                                removeFromGrid(f.path)
+                                removeFromGrid(setOf(f.mediaKey))
                             }
                             null -> { logLine("DELETE: no response (timeout / no session)."); toast(getString(R.string.delete_no_response)) }
                             else -> {
@@ -1990,7 +1992,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                     0 -> {
                         logLine("DELETE OK (status 0x0000): ${files.size} files")
                         toast(getString(R.string.bulk_deleted, files.size))
-                        removeFromGrid(files.map { it.path }.toSet())
+                        removeFromGrid(files.map { it.mediaKey }.toSet())
                     }
                     // One command, one answer: there is no partial success to report. A no-reply may
                     // still have landed, which is why nothing is dropped from the grid here — the next
@@ -2015,14 +2017,12 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
      * first was destroyed. Mimo does re-list after each delete, but to refresh what it *shows*, not
      * because the handles moved. Zeroing them made every delete after the first look unavailable.
      */
-    private fun removeFromGrid(path: String) = removeFromGrid(setOf(path))
-
-    private fun removeFromGrid(paths: Set<String>) {
+    private fun removeFromGrid(keys: Set<String>) {
         val ad = adapter ?: return
         // Drop them from the queue as well, or the Download FAB keeps counting files that no longer
         // exist and a later download tries to fetch them.
-        ad.dequeuePaths(paths)
-        showGrid(ad.allFilesSnapshot().filter { it.path !in paths }, preserveFilters = true)
+        ad.dequeue(keys)
+        showGrid(ad.allFilesSnapshot().filter { it.mediaKey !in keys }, preserveFilters = true)
     }
 
     private fun toast(s: String) =
@@ -2033,7 +2033,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
      *
      * Only fires when the previous run has actually finished — the loss and the rejoin race each
      * other, so this is called from both the rejoin and the run's teardown and whichever lands last
-     * does the work. Failed items are still queued (`dequeuePaths` only drops what landed), and
+     * does the work. Failed items stay queued, and
      * `downloadOne` resumes from the partial file's size, so this continues rather than restarts.
      */
     private fun maybeResumeAfterRejoin() {
@@ -2052,8 +2052,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         }
         val ad = adapter ?: run { logLine("Nothing listed yet — tap Offload first."); return }
         val jobs = ad.selectedEntries().map { MediaDownloader.Job(it.first, it.second) }
-        // Queue keys parallel to [jobs] — used to drop each cell from the queue once it lands. Bursts queue
-        // under the lead's path (the map key), which is NOT job.file.path, so we map by index, not by file.
+        // Jobs and queue keys have the same order. Burst jobs use the lead's key when dequeued.
         val keys = ad.selectedKeys()
         if (jobs.isEmpty()) {
             logLine("No files queued (tap a cell to preview + queue).")
@@ -2106,7 +2105,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                 main.post {
                     // Everything now on the device leaves the queue (saved + already-present); only
                     // failed/paused items stay so a later Download resumes them.
-                    adapter?.dequeuePaths(doneKeys.toList())
+                    adapter?.dequeue(doneKeys.toList())
                     updateDownloadFab()
                     overallBar.progress = 100
                     overallText.text = getString(R.string.download_done, saved, skipped, failed)
@@ -2116,11 +2115,16 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                 logLine("DONE: $saved saved, $skipped skipped, $failed failed")
             }
         }
+        val session = datalink as? CameraSession
         downloadRunning = true
         updateDownloadFab()
         Thread {
             try {
-                MediaDownloader(this, http, ::logLine).run(jobs, listener)
+                val route = session?.resolveDownloadRoute(jobs.map { it.file })
+                val resolved = if (route == null) jobs else jobs.map { job ->
+                    if (job.file.isActionDcf) job.copy(file = job.file.copy(dcfRoute = route)) else job
+                }
+                MediaDownloader(this, http, ::logLine).run(resolved, listener)
             } finally {
                 // In a finally, not in onComplete: a throw anywhere in the run would otherwise wedge
                 // the guard on and leave Download dead for the rest of the session.

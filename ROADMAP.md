@@ -14,6 +14,11 @@ seam with the record layout corrected, the 65-byte stride confirmed on a second 
 tests whether `:80` is gated on playback mode. That probe is the experiment that answers this item's
 core question; it has never been run against an Action.
 
+**Branch: `support-osmo-action-2-3`.** Main plus the Action 2/3 HTTP path: the descriptor list decoder,
+Mimo's per-model route (Action 2 indexed `/v1`, Action 3 path-based `/v2`), and a check that fetches a
+listed original's first bytes over HTTP while the datalink stays ACKed. If that check fails, download is
+disabled with a message instead of retrying every file. Not yet run on an Action 2 or 3.
+
 **Blockers:** none any more. Unblocked 2026-08-07 — a decompiled DJI-derived app's media layer turns out
 to be index-based as well, so the download path can be read off rather than guessed at. Two smaller
 fixes ride along: the AP keepalive does not hold an Action's AP (`onLost` ~40 s after the

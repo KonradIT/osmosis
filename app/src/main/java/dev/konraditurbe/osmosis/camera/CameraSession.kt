@@ -1,8 +1,12 @@
 package dev.konraditurbe.osmosis.camera
 
+import dev.konraditurbe.osmosis.ble.CameraModel.LegacyActionAlbum
 import dev.konraditurbe.osmosis.core.CameraFile
 import dev.konraditurbe.osmosis.core.StorageRules
+import dev.konraditurbe.osmosis.dcf.DcfAddressing.Route
+import dev.konraditurbe.osmosis.dcf.DcfRecords
 import dev.konraditurbe.osmosis.duml.DjiCrc
+import dev.konraditurbe.osmosis.net.ActionHttpMedia
 import dev.konraditurbe.osmosis.net.DumlSession
 import dev.konraditurbe.osmosis.net.DumlTransport
 
@@ -26,7 +30,13 @@ class CameraSession(
     log: (String) -> Unit,
     port: Int = 9004,
     tcpPoke: Boolean = true,
+    /** Set for Osmo Action 2 and 3, which list DCF descriptors and serve originals over HTTP. */
+    private val legacyAlbum: LegacyActionAlbum? = null,
 ) : DumlSession(log, port, tcpPoke, isDrone = false) {
+
+    private val preferredDcfRoute = if (legacyAlbum == LegacyActionAlbum.ACTION_3) Route.V2 else Route.V1
+    private val dcfRoutes = listOf(preferredDcfRoute, if (preferredDcfRoute == Route.V1) Route.V2 else Route.V1)
+    @Volatile private var verifiedDcfRoute: Route? = null
 
     /**
      * Remaining hex-dump budget for this session, in bytes of manifest.
@@ -163,7 +173,7 @@ class CameraSession(
      *
      * [declared] is the manifest's own `u32-LE` header count — the number of records this page carries
      * (45 on every full page in the fixtures; `0` on an Action 5/6, which writes no count). [records]
-     * is how many media-path fields were actually in the bytes. A page with fewer records than it
+     * counts the media paths or, for a complete descriptor page, all the wire records. A page with fewer records than it
      * declared was cut short in transit — the collector stopped listening before the last chunks
      * landed — and its tail is missing, which on a list ordered newest-first is the oldest files.
      *
@@ -350,24 +360,75 @@ class CameraSession(
         // one live effect was to make an empty camera pay a re-registration and then be told to power
         // itself off and on. If a camera ever does wedge for some other reason, a log saying so beats a
         // retry that hides it — the sequence-channel mismatch is still reported by [openDatalink].
-        val files = queryNewestPage()
-
-        // Seed lazy-pagination state: dedup set + one cursor per store, each the oldest handle in that
-        // store's slice of this page. A store with nothing on it keeps its newest-page selector and
-        // simply never advances; the other store still pages.
-        seenKeys.clear(); seenKeys.addAll(files.map { pageKey(it) })
-        val sdOldest = oldestHandle(files, SD_STORE, below = Long.MAX_VALUE)
-        val intOldest = oldestHandle(files, INTERNAL_STORE, below = Long.MAX_VALUE)
-        sdCursor = sdOldest ?: NEWEST_SD
-        internalCursor = intOldest ?: NEWEST_INTERNAL
-        moreAvailable = storeHasOlderPage(storeSlice(files, SD_STORE).size, sdOldest != null, lastSlices[SD_STORE]) ||
-            storeHasOlderPage(storeSlice(files, INTERNAL_STORE).size, intOldest != null, lastSlices[INTERNAL_STORE])
-        if (debugPageForce) moreAvailable = sdOldest != null || intOldest != null
-        noteEndedStores(files, sdOldest != null, intOldest != null)
-        log("datalink: parsed ${files.size} media files (newest page; ${cursorLog()}; more=$moreAvailable)")
-        logPageEvidence(files, files, NEWEST_SD, NEWEST_INTERNAL)
+        val page = queryNewestPage()
+        seenKeys.clear()
+        sdCursor = NEWEST_SD
+        internalCursor = NEWEST_INTERNAL
+        val files = if (legacyAlbum != null) {
+            takePage(page, "newest page", retry = lastSlices.values.any { it.incomplete }, firstPage = true)
+        } else {
+            seenKeys.addAll(page.map { pageKey(it) })
+            val sdOldest = oldestHandle(page, SD_STORE, below = Long.MAX_VALUE)
+            val intOldest = oldestHandle(page, INTERNAL_STORE, below = Long.MAX_VALUE)
+            sdCursor = sdOldest ?: NEWEST_SD
+            internalCursor = intOldest ?: NEWEST_INTERNAL
+            moreAvailable = storeHasOlderPage(storeSlice(page, SD_STORE).size, sdOldest != null, lastSlices[SD_STORE]) ||
+                storeHasOlderPage(storeSlice(page, INTERNAL_STORE).size, intOldest != null, lastSlices[INTERNAL_STORE])
+            if (debugPageForce) moreAvailable = sdOldest != null || intOldest != null
+            noteEndedStores(page, sdOldest != null, intOldest != null)
+            log("datalink: parsed ${page.size} media files (newest page; ${cursorLog()}; more=$moreAvailable)")
+            logPageEvidence(page, page, NEWEST_SD, NEWEST_INTERNAL)
+            page
+        }
+        val samples = actionRouteSamples(files)
+        if (samples.isNotEmpty()) {
+            verifiedDcfRoute = checkAlbumRoute(samples, ActionHttpMedia(ip, log))
+            log("datalink: HTTP media route: ${verifiedDcfRoute ?: "unverified, will check again on download"}")
+        }
         onFetchProgress?.invoke(100)
-        return files
+        return files.map(::withVerifiedRoute)
+    }
+
+    internal fun withVerifiedRoute(file: CameraFile): CameraFile {
+        val route = verifiedDcfRoute ?: return file
+        return if (file.isActionDcf && file.dcfRoute != route) file.copy(dcfRoute = route) else file
+    }
+
+    /** Recheck a failed startup probe with queued originals while the live session owns the UDP socket. */
+    internal fun resolveDownloadRoute(files: List<CameraFile>): Route? {
+        verifiedDcfRoute?.let { return it }
+        val ip = tx.peerIp ?: return null
+        val samples = actionRouteSamples(files)
+        if (samples.isEmpty()) return null
+        return ActionHttpMedia(ip, log).findRoute(samples, dcfRoutes)?.also { verifiedDcfRoute = it }
+    }
+
+    private fun actionRouteSamples(files: List<CameraFile>): List<CameraFile> =
+        files.filter { it.isActionDcf }.sortedBy { it.sizeBytes }.take(2)
+
+    /**
+     * Fetch a listed original's first bytes over HTTP while the datalink keeps getting ACKs and a 1 Hz
+     * presence beat: an Action 2/3 drops the session if the app goes quiet during the check.
+     */
+    private fun checkAlbumRoute(samples: List<CameraFile>, probe: ActionHttpMedia): Route? {
+        var lastRx = System.nanoTime()
+        var lastPresence = lastRx
+        val deadline = lastRx + 12_000_000_000L
+        return probe.checkWhileConnected(samples, dcfRoutes, retry = false) {
+            if (!tx.isOpen || System.nanoTime() >= deadline) return@checkWhileConnected false
+            val packets = recvAll(200)
+            parseStatus(packets)
+            val now = System.nanoTime()
+            if (packets.isNotEmpty()) lastRx = now
+            sendAck()
+            if (now - lastPresence >= 1_000_000_000L) {
+                holdPlayback()
+                lastPresence = now
+            }
+            val peerActive = now - lastRx <= 3_000_000_000L
+            if (!peerActive) log("datalink: camera stopped answering during the HTTP check")
+            peerActive
+        }
     }
 
     /**
@@ -390,10 +451,9 @@ class CameraSession(
     private fun queryNewestPage(): List<CameraFile> {
         // Byte-identical to the proven newest-page blob (PaginationTest pins it); built through listCmd
         // so a debug page size reaches the first page too.
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, NEWEST_SD), receiverType = 0x01, receiverId = 0)
         val blob = java.io.ByteArrayOutputStream()
         storeEnded.clear(); unansweredPages = 0
-        collectPage(blob, NEWEST_INTERNAL, batches = 15, sdHold = true, internalHold = true) { batch, count, changed ->
+        collectPage(blob, pageQueries(newest = true), batches = 15) { batch, count, changed ->
             holdPlayback()
             if (changed) log("datalink: $count files (batch $batch)")
             onFetchProgress?.invoke((55 + batch * 6).coerceAtMost(95))
@@ -401,21 +461,29 @@ class CameraSession(
         return collectStores(retrySdIfNotReady(blob))
     }
 
-    /**
-     * Collect one two-store page into [blob], batch-paced (first load, fresh-session page). The SD
-     * query is already out. Its transfer is released once its answer is in, then the internal store is
-     * asked with [internalCursor] and its transfer run the same way; the page is over when that one is
-     * released. With stores that answer at once: SD release on batch 1, internal query on batch 2,
-     * internal release and the end of the page on batch 3, as it always was.
-     */
+    internal data class ListQuery(val ctr: Int, val cursor: Long, val hold: Boolean)
+
+    internal fun pageQueries(newest: Boolean): List<ListQuery> = buildList {
+        if (newest || legacyAlbum == null || holds(SD_STORE)) {
+            add(ListQuery(SD_QUERY_CTR, if (newest) NEWEST_SD else sdCursor, newest || holds(SD_STORE)))
+        }
+        if (legacyAlbum != LegacyActionAlbum.ACTION_3 && (newest || legacyAlbum == null || holds(INTERNAL_STORE))) {
+            add(ListQuery(INTERNAL_QUERY_CTR, if (newest) NEWEST_INTERNAL else internalCursor, newest || holds(INTERNAL_STORE)))
+        }
+    }
+
+    /** Collect a page, releasing each store's transfer before asking for the next one. */
     private fun collectPage(
-        blob: java.io.ByteArrayOutputStream, internalCursor: Long, batches: Int,
-        sdHold: Boolean, internalHold: Boolean, perBatch: (batch: Int, count: Int, changed: Boolean) -> Unit = { _, _, _ -> },
+        blob: java.io.ByteArrayOutputStream, queries: List<ListQuery>, batches: Int,
+        perBatch: (batch: Int, count: Int, changed: Boolean) -> Unit = { _, _, _ -> },
     ) {
-        val sd = transferByBatch(SD_QUERY_CTR, sdHold)
-        val internal = transferByBatch(INTERNAL_QUERY_CTR, internalHold)
-        var internalAskedAt = -1
-        var internalFrom = 0
+        val first = queries.firstOrNull() ?: return
+        val second = queries.getOrNull(1)
+        val firstTransfer = transferByBatch(first.ctr, first.hold)
+        val secondTransfer = second?.let { transferByBatch(it.ctr, it.hold) }
+        sendDuml(0x00, 0x26, listCmd(first.ctr, first.cursor), receiverType = 0x01, receiverId = 0)
+        var secondAskedAt = -1
+        var secondFrom = 0
         var lastCount = -1
         for (batch in 0 until batches) {
             for (r in recvAll(800)) blob.write(r); sendAck()
@@ -423,12 +491,15 @@ class CameraSession(
             val count = distinctPaths(blob)
             perBatch(batch, count, count != lastCount)
             lastCount = count
-            if (!sd.released) stepTransfer(sd, batch, raw)
-            else if (internalAskedAt < 0) {
-                sendDuml(0x00, 0x26, listCmd(INTERNAL_QUERY_CTR, internalCursor), receiverType = 0x01, receiverId = 0)
-                internalAskedAt = batch
-                internalFrom = raw.size                    // frames before this belong to an earlier transfer
-            } else if (stepTransfer(internal, batch - internalAskedAt, raw, internalFrom)) break
+            if (!firstTransfer.released) {
+                if (stepTransfer(firstTransfer, batch, raw) && second == null) break
+            } else if (second != null && secondTransfer != null) {
+                if (secondAskedAt < 0) {
+                    sendDuml(0x00, 0x26, listCmd(second.ctr, second.cursor), receiverType = 0x01, receiverId = 0)
+                    secondAskedAt = batch
+                    secondFrom = raw.size
+                } else if (stepTransfer(secondTransfer, batch - secondAskedAt, raw, secondFrom)) break
+            }
         }
     }
 
@@ -452,7 +523,7 @@ class CameraSession(
     private fun stepTransfer(t: ListTransfer, step: Int, raw: ByteArray, from: Int = 0): Boolean {
         val name = if (t.ctr == SD_QUERY_CTR) "SD" else "internal"
         val bytes = manifestBytes(raw, requestCtr = t.ctr)
-        val records = countMediaPaths(bytes)
+        val records = listRecordCount(bytes)
         var answer = answerState(raw, t.ctr, from)
         // Where the body writes a count, every declared record being in settles it, flag or no flag.
         if (answer == Answer.STREAMING && bytes.size >= 4 && u32le(bytes, 0) in 1..COUNT_MAX.toLong() &&
@@ -480,23 +551,31 @@ class CameraSession(
      * taking it for the end is how an Action 6 stopped at 177 of its internal files (issue #53).
      */
     private fun unansweredStores(page: List<CameraFile>): List<Int> =
-        listOf(SD_STORE to (sdCursor != NEWEST_SD), INTERNAL_STORE to (internalCursor != NEWEST_INTERNAL))
-            .filter { (store, populated) ->
-                populated && store !in storeEnded && storeSlice(page, store).isEmpty() &&
-                    lastAnswers[store] != Answer.DONE && lastAnswers[store] != Answer.EMPTY
-            }.map { it.first }
+        listOf(SD_STORE, INTERNAL_STORE).filter { store ->
+            val info = lastSlices[store]
+            val empty = pageRecordCount(storeSlice(page, store), info) == 0
+            holds(store) && (legacyAlbum != null && info?.incomplete == true ||
+                empty && lastAnswers[store] != Answer.DONE && lastAnswers[store] != Answer.EMPTY)
+        }
 
     /** Latch the stores this page showed to be finished: answered, and nothing older behind it. */
-    private fun noteEndedStores(page: List<CameraFile>, sdMoved: Boolean, internalMoved: Boolean) {
+    private fun noteEndedStores(page: List<CameraFile>, sdMoved: Boolean, internalMoved: Boolean, firstPage: Boolean = false) {
         for ((store, moved) in listOf(SD_STORE to sdMoved, INTERNAL_STORE to internalMoved)) {
-            val slice = storeSlice(page, store)
-            if (slice.isNotEmpty() && !storeHasOlderPage(slice.size, moved, lastSlices[store])) storeEnded += store
+            val info = lastSlices[store]
+            val count = pageRecordCount(storeSlice(page, store), info)
+            if (legacyAlbum != null && info?.incomplete == true) continue
+            val answeredEmpty = legacyAlbum != null && count == 0 &&
+                (firstPage || lastAnswers[store] == Answer.DONE || lastAnswers[store] == Answer.EMPTY)
+            if (answeredEmpty || count > 0 && !storeHasOlderPage(count, moved, info)) storeEnded += store
         }
     }
 
     /** Does [store] get a patient transfer on an older page? Only while it has older files to give. */
-    private fun holds(store: Int) =
-        store !in storeEnded && (if (store == SD_STORE) sdCursor != NEWEST_SD else internalCursor != NEWEST_INTERNAL)
+    private fun holds(store: Int): Boolean {
+        if (store in storeEnded) return false
+        if (legacyAlbum != null) return store == SD_STORE || legacyAlbum == LegacyActionAlbum.ACTION_2
+        return if (store == SD_STORE) sdCursor != NEWEST_SD else internalCursor != NEWEST_INTERNAL
+    }
 
     /**
      * Re-ask for the SD list when the first query came back with nothing.
@@ -524,7 +603,7 @@ class CameraSession(
             if (!sd.released) stepTransfer(sd, batch, blob.toByteArray(), from = first.size)
         }
         val again = blob.toByteArray()
-        val n = countMediaPaths(manifestBytes(again, requestCtr = SD_QUERY_CTR))
+        val n = listRecordCount(manifestBytes(again, requestCtr = SD_QUERY_CTR))
         log("datalink: SD retry -> $n record(s)")
         return again
     }
@@ -561,18 +640,24 @@ class CameraSession(
         if (keepAliveOn) {
             // A two-store page can take several seconds: the Xtra answered the internal query ~2.5 s
             // after the SD one on a newest-page load. The old 4 s deadline cut such pages short.
+            val queries = pageQueries(newest = false)
+            val first = queries.firstOrNull() ?: return emptyList()
+            val second = queries.getOrNull(1)
             val blob = runManifestQuery(
-                listCmd(SD_QUERY_CTR, sdCursor),
-                listCmd(INTERNAL_QUERY_CTR, internalCursor),
+                listCmd(first.ctr, first.cursor),
+                *listOfNotNull(second?.let { listCmd(it.ctr, it.cursor) }).toTypedArray(),
                 timeoutMs = PAGE_STREAM_TIMEOUT_MS,
-                sdList = true)
+                firstList = first,
+                nextList = second)
             val page = blob?.let { collectStores(it) } ?: emptyList()
             // A truncated slice is not a page: taking it would make the count rule call the library
             // finished. Neither is one where a store that has older files answered with nothing. Re-ask
             // in a fresh session instead, whose 800 ms windows give the camera room to finish.
             val truncated = lastSlices.values.any { it.incomplete }
             val unanswered = unansweredStores(page)
-            if (page.isNotEmpty() && !truncated && unanswered.isEmpty()) {
+            val receivedPage = page.isNotEmpty() || legacyAlbum != null &&
+                lastSlices.values.any { it.records > 0 }
+            if (blob != null && receivedPage && !truncated && unanswered.isEmpty()) {
                 unansweredPages = 0
                 return takePage(page, "next page(inline)")
             }
@@ -601,8 +686,7 @@ class CameraSession(
         sendDuml(0x02, 0x0c, hex("01010001"), receiverType = 0x01, receiverId = 0)     // enter playback
         for (b in 0 until 2) { recvAll(250); sendAck() }
         val blob = java.io.ByteArrayOutputStream()
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, sdCursor), receiverType = 0x01, receiverId = 0)
-        collectPage(blob, internalCursor, batches = 14, sdHold = holds(SD_STORE), internalHold = holds(INTERNAL_STORE))
+        collectPage(blob, pageQueries(newest = false), batches = 14)
         val page = collectStores(blob.toByteArray())
         // A store that went unanswered keeps the page open for another pull. Twice in a row and it is
         // given up on, so a store that will never answer cannot keep the spinner armed for ever.
@@ -622,10 +706,10 @@ class CameraSession(
      * [moreAvailable] and return the new files. [retry] keeps the pull-up armed for a store that has
      * yet to answer, whatever the stores that did answer say.
      */
-    private fun takePage(page: List<CameraFile>, what: String, retry: Boolean = false): List<CameraFile> {
+    private fun takePage(page: List<CameraFile>, what: String, retry: Boolean = false, firstPage: Boolean = false): List<CameraFile> {
         val before = sdCursor to internalCursor
         val step = stepPagination(sdCursor, internalCursor, page, seenKeys, lastSlices)
-        noteEndedStores(page, step.sdCursor != sdCursor, step.internalCursor != internalCursor)
+        noteEndedStores(page, step.sdCursor != sdCursor, step.internalCursor != internalCursor, firstPage)
         sdCursor = step.sdCursor
         internalCursor = step.internalCursor
         moreAvailable = step.moreAvailable || retry
@@ -890,7 +974,22 @@ class CameraSession(
     private fun cursorLog() = "sd=0x%08x int=0x%08x".format(sdCursor, internalCursor)
 
     /** Dedup key across pages. Store-qualified because the same filename can exist on BOTH stores. */
-    private fun pageKey(f: CameraFile) = "${storeOf(f)}:${f.path}"
+    private fun pageKey(f: CameraFile) = if (f.isActionDcf) f.mediaKey else "${storeOf(f)}:${f.path}"
+
+    private fun pageRecordCount(slice: List<CameraFile>, info: SliceInfo?): Int =
+        if (legacyAlbum != null && info != null && info.records > 0) info.records else slice.size
+
+    private fun nextPageCursor(page: List<CameraFile>, store: Int, cursor: Long, fresh: List<CameraFile>,
+                               info: SliceInfo?): Long? {
+        if (legacyAlbum == null) return oldestHandle(page, store, below = cursor)
+        if (!holds(store) || info?.incomplete == true) return null
+        val slice = storeSlice(page, store)
+        val count = pageRecordCount(slice, info)
+        if (count == 0 || slice.isNotEmpty() && fresh.none { storeOf(it) == store }) return null
+        // The high bits select the store. Mimo advances the one-based offset by all wire records,
+        // including types that Osmosis does not show in the gallery.
+        return cursor + count
+    }
 
     /**
      * Pure pagination step for the grid's infinite scroll — **one cursor per store**, advanced
@@ -898,9 +997,8 @@ class CameraSession(
      *
      * Given the current cursors and a freshly-decoded [page]: returns the files not already in [seen]
      * (which it updates, keyed by store + path); each store's next cursor = the oldest handle in that
-     * store's slice strictly older than that store's current cursor, or the cursor unchanged when the
-     * store is out; and whether another page is likely — new files on this one AND at least one store
-     * both advanced and came back full ([hasOlderPage]).
+     * store's slice strictly older than that store's current cursor. Action 2/3 advance by records
+     * consumed. Another page is likely when a store advanced and returned a full page.
      *
      * A store that runs out simply stops advancing while the other keeps going, and a camera with only
      * one store populated pages on that one. Under the old single cursor an SD-only body could not page
@@ -913,16 +1011,22 @@ class CameraSession(
         seen: MutableSet<String>,
         info: Map<Int, SliceInfo> = emptyMap(),
     ): PageStep {
-        val fresh = page.filter { seen.add(pageKey(it)) }
-        val sdOldest = oldestHandle(page, SD_STORE, below = sdCursor)
-        val intOldest = oldestHandle(page, INTERNAL_STORE, below = internalCursor)
-        var more = fresh.isNotEmpty() && (
-            storeHasOlderPage(storeSlice(page, SD_STORE).size, sdOldest != null, info[SD_STORE]) ||
-                storeHasOlderPage(storeSlice(page, INTERNAL_STORE).size, intOldest != null, info[INTERNAL_STORE]))
+        val fresh = page.filter { file ->
+            val complete = legacyAlbum == null || info[storeOf(file)]?.incomplete != true
+            complete && seen.add(pageKey(file))
+        }
+        val sdInfo = info[SD_STORE]
+        val internalInfo = info[INTERNAL_STORE]
+        val nextSd = nextPageCursor(page, SD_STORE, sdCursor, fresh, sdInfo)
+        val nextInternal = nextPageCursor(page, INTERNAL_STORE, internalCursor, fresh, internalInfo)
+        val advanced = legacyAlbum != null || fresh.isNotEmpty()
+        var more = advanced && (
+            storeHasOlderPage(pageRecordCount(storeSlice(page, SD_STORE), sdInfo), nextSd != null, sdInfo) ||
+                storeHasOlderPage(pageRecordCount(storeSlice(page, INTERNAL_STORE), internalInfo), nextInternal != null, internalInfo))
         // DEBUG `--ez pageforce true`: ignore the short-page test and keep walking while a cursor moves
         // and the page brought something new — to see whether a "final" page really was final.
-        if (debugPageForce) more = fresh.isNotEmpty() && (sdOldest != null || intOldest != null)
-        return PageStep(fresh, sdOldest ?: sdCursor, intOldest ?: internalCursor, more)
+        if (debugPageForce) more = advanced && (nextSd != null || nextInternal != null)
+        return PageStep(fresh, nextSd ?: sdCursor, nextInternal ?: internalCursor, more)
     }
 
     // ---- inline commands on the live session (#12) --------------------------------------------------
@@ -936,9 +1040,8 @@ class CameraSession(
         val replySet: Int, val replyCmd: Int, val deadlineMs: Long,
         val primeFrames: List<ByteArray> = emptyList(),  // extra frames, one per tick after the query (stream priming)
         val stream: Boolean = false,        // true = collect the 0x00/0x27 manifest stream until it settles
-        val sdTransfer: ListTransfer? = null,       // set = the query is an SD list: release its transfer first, then prime
-        val internalTransfer: ListTransfer? = null, // set with it: the last prime frame is the internal query, and the
-                                                    // page is over when this transfer is released
+        val firstTransfer: ListTransfer? = null,
+        val nextTransfer: ListTransfer? = null,
     ) {
         val blob = java.io.ByteArrayOutputStream()   // raw datagrams for a stream query
         @Volatile var reply: ByteArray? = null
@@ -973,23 +1076,21 @@ class CameraSession(
      * then [trigger] one tick later, collect the `0x00/0x27` stream until the file count settles, and return
      * the raw blob (feed to `manifestBytes` + `decodeManifest`). Null if the keep-alive isn't running.
      */
-    fun runManifestQuery(
-        payload: ByteArray, vararg primeFrames: ByteArray, timeoutMs: Long = 4000, sdList: Boolean = false,
+    private fun runManifestQuery(
+        payload: ByteArray, vararg primeFrames: ByteArray, timeoutMs: Long = 4000,
+        firstList: ListQuery? = null, nextList: ListQuery? = null,
     ): ByteArray? {
         // Completion is decided on the keep-alive tick: the camera's own `end` frame for every counter it
         // opened, else the path count sitting still for STREAM_QUIET_TICKS, else [timeoutMs] — and a
         // deadline hit hands back whatever arrived, which the page step then checks for truncation.
         //
-        // With [sdList], [payload] is the SD list query and the last prime frame the internal one. The
-        // SD transfer is released when its answer is in ([stepTransfer]), the prime frames follow that
-        // release one per tick, and the page is over when the internal transfer is released in turn —
-        // not on an end frame, which an Action 6 raises before the data. Without [sdList] the prime
-        // frames go out one per tick straight after the query.
+        // For album pages, step each store's transfer until release before moving to the next query.
+        // An end frame can precede data. Group expansion sends its prime frames straight after the query.
         if (!keepAliveOn) return null
         val c = PendingCmd(0x00, 0x26, payload, 0x01, 0, 2, 0x00, 0x27,
             System.currentTimeMillis() + timeoutMs, primeFrames = primeFrames.toList(), stream = true,
-            sdTransfer = if (sdList) transferByTick(SD_QUERY_CTR, holds(SD_STORE)) else null,
-            internalTransfer = if (sdList) transferByTick(INTERNAL_QUERY_CTR, holds(INTERNAL_STORE)) else null)
+            firstTransfer = firstList?.let { transferByTick(it.ctr, it.hold) },
+            nextTransfer = nextList?.let { transferByTick(it.ctr, it.hold) })
         cmdQueue.add(c)
         while (!c.done && System.currentTimeMillis() < c.deadlineMs + 600) runCatching { Thread.sleep(30) }
         return c.reply
@@ -1202,10 +1303,16 @@ class CameraSession(
                         if (c.stream) {
                             for (r in dg) c.blob.write(r)
                             c.ticks++
-                            val sd = c.sdTransfer
-                            val internal = c.internalTransfer
-                            if (sd != null && !sd.released) {           // hold the prime frames for the SD release
-                                if (stepTransfer(sd, c.ticks, c.blob.toByteArray())) c.primeFrom = c.ticks
+                            val first = c.firstTransfer
+                            val internal = c.nextTransfer
+                            if (first != null && !first.released) {
+                                val raw = c.blob.toByteArray()
+                                if (stepTransfer(first, c.ticks, raw)) {
+                                    c.primeFrom = c.ticks
+                                    if (internal == null) {
+                                        c.reply = raw; c.done = true; awaitingCmd = null
+                                    }
+                                }
                             } else if (c.ticks - c.primeFrom in 1..c.primeFrames.size) {  // then one prime frame per tick
                                 sendDuml(c.set, c.cmd, c.primeFrames[c.ticks - c.primeFrom - 1], receiverType = c.rType, receiverId = c.rId, cmdType = c.cType)
                                 if (c.ticks - c.primeFrom == c.primeFrames.size) {       // that was the internal query
@@ -1225,7 +1332,7 @@ class CameraSession(
                             // rule then read as the end of the library.
                             // Those two tests are for the other stream queries (group expand). A list page
                             // ends on its internal transfer above: an end frame is no proof of an answer.
-                            val allSent = internal == null && c.ticks >= c.primeFrom + c.primeFrames.size + 1
+                            val allSent = first == null && c.ticks >= c.primeFrom + c.primeFrames.size + 1
                             if (c.done) {
                                 // the internal transfer closed the page on this tick
                             } else if (allSent && cnt > 0 && streamsEnded(c.blob.toByteArray())) {
@@ -1653,23 +1760,35 @@ class CameraSession(
         // like one list being fitted twice rather than two stores each being fitted once.
         val tally = chunkTally(raw)
         lastSlices.clear()
+        lastAnswers.clear()
         fun sliceOf(ctr: Int): List<CameraFile> {
-            val store = if (ctr == SD_QUERY_CTR) "SD" else "internal"
+            val mount = if (ctr == SD_QUERY_CTR) SD_STORE else INTERNAL_STORE
+            val store = storeName(mount)
             val bytes = manifestBytes(raw, requestCtr = ctr)
-            val files = bytes.takeIf { it.isNotEmpty() }?.let { decodeManifest(it, store) } ?: emptyList()
+            val descriptors = actionPage(bytes)
+            val files = when {
+                descriptors != null -> {
+                    if (descriptors.count > 0) dumpManifest(bytes)
+                    actionFiles(descriptors, store)
+                }
+                bytes.isNotEmpty() -> decodeManifest(bytes, store)
+                else -> emptyList()
+            }
             val info = SliceInfo(
                 declared = if (bytes.size >= 4) u32le(bytes, 0).toInt() else -1,
-                records = countMediaPaths(bytes),
-                endMarker = hasEndMarker(bytes),
+                records = descriptors?.count ?: countMediaPaths(bytes),
+                endMarker = descriptors?.endOfList ?: hasEndMarker(bytes),
                 ended = (tally[ctr]?.get(0x03) ?: 0) > 0)
-            lastSlices[if (ctr == SD_QUERY_CTR) SD_STORE else INTERNAL_STORE] = info
-            lastAnswers[if (ctr == SD_QUERY_CTR) SD_STORE else INTERNAL_STORE] = answerState(raw, ctr)
+            lastSlices[mount] = info
+            lastAnswers[mount] = if (descriptors != null) {
+                if (descriptors.count == 0) Answer.EMPTY else Answer.DONE
+            } else answerState(raw, ctr)
             if (info.incomplete) log("datalink: $store slice TRUNCATED — header declares ${info.declared}" +
                 " records, ${info.records} arrived (end frame ${if (info.ended) "seen" else "missing"})")
             return files
         }
         val sd = sliceOf(SD_QUERY_CTR)
-        val internal = sliceOf(INTERNAL_QUERY_CTR)
+        val internal = if (legacyAlbum == LegacyActionAlbum.ACTION_3) emptyList() else sliceOf(INTERNAL_QUERY_CTR)
         // A store that answers with nothing and a store that was never answered look identical once the
         // slice is empty, and they need opposite fixes: an unreadable card vs a query the camera dropped.
         // The census separates them by counting the reply frames the camera actually sent under each
@@ -1682,7 +1801,7 @@ class CameraSession(
         // to fix; `start` with no `data` is the camera's answer and is not a bug.
         if (sd.isEmpty()) log("datalink: SD slice empty — reply frames by request counter: ${chunkCensus(raw)}" +
             "; SD control frames: ${controlFrames(raw, SD_QUERY_CTR)}")
-        val ambiguous = sd.isNotEmpty() && internal.isNotEmpty() &&
+        val ambiguous = legacyAlbum == null && sd.isNotEmpty() && internal.isNotEmpty() &&
             sd.map { it.path }.toSet() == internal.map { it.path }.toSet()
         if ((sd.isEmpty() && internal.isEmpty()) || ambiguous) {
             val merged = decodeManifest(manifestBytes(raw))
@@ -1693,8 +1812,12 @@ class CameraSession(
         log("datalink: per-store lists — SD ${sd.size}, internal ${internal.size} (no probing needed)")
         // Internal first: it is the larger store on every camera we have, so on the rare overlap the
         // kept copy is the one more likely to be right.
-        return (internal.map { it.copy(storage = 1, storageKnown = true) } +
-            sd.map { it.copy(storage = 0, storageKnown = true) }).distinctBy { it.path }
+        // The request identifies the mount for path-based downloads. Indexed requests retain
+        // the original packed index as transmitted by the camera.
+        fun fromStore(files: List<CameraFile>, mount: Int) = files.map {
+            it.copy(storage = mount, storageKnown = true)
+        }
+        return (fromStore(internal, INTERNAL_STORE) + fromStore(sd, SD_STORE)).distinctBy { it.mediaKey }
     }
 
     /**
@@ -1821,8 +1944,21 @@ class CameraSession(
     }
 
     /** Distinct media paths seen so far — lets the collect loop stop once the list stops growing. */
-    private fun distinctPaths(blob: java.io.ByteArrayOutputStream): Int =
-        countMediaPaths(manifestBytes(blob.toByteArray()))
+    private fun distinctPaths(blob: java.io.ByteArrayOutputStream): Int {
+        val raw = blob.toByteArray()
+        if (legacyAlbum == null) return countMediaPaths(manifestBytes(raw))
+        // Descriptor blobs have individual count and length headers, so count each answer on its own.
+        val sd = listRecordCount(manifestBytes(raw, SD_QUERY_CTR))
+        return if (legacyAlbum == LegacyActionAlbum.ACTION_2)
+            sd + listRecordCount(manifestBytes(raw, INTERNAL_QUERY_CTR)) else sd
+    }
+
+    /** Media paths in a list body, or the declared count of a complete Action 2/3 descriptor list. */
+    private fun listRecordCount(bytes: ByteArray): Int =
+        actionPage(bytes)?.count ?: countMediaPaths(bytes)
+
+    private fun actionPage(bytes: ByteArray): DcfRecords.ActionPage? =
+        if (legacyAlbum == null) null else DcfRecords.decodeActionPage(bytes)
 
     private val primaryExts = setOf("MP4", "MOV", "JPG", "JPEG", "DNG", "OSV", "INSV", "HEIC")
     private val proxyExts = setOf("LRF", "LRV")
@@ -1887,7 +2023,17 @@ class CameraSession(
         return files.map { if (it.handle in shared) it.copy(handleShared = true) else it }
     }
 
+    private fun actionFiles(page: DcfRecords.ActionPage, store: String): List<CameraFile> {
+        if (page.count > 0) log("datalink: decoded ${page.records.size} of ${page.count} DCF records${storeTag(store)}")
+        return page.records.map { it.toCameraFile(verifiedDcfRoute ?: preferredDcfRoute) }
+    }
+
     private fun decodeManifest(bytes: ByteArray, store: String = ""): List<CameraFile> {
+        val descriptors = actionPage(bytes)
+        if (descriptors != null) {
+            if (descriptors.count > 0) dumpManifest(bytes)
+            return actionFiles(descriptors, store)
+        }
         val comp = decodeComposite(bytes, store)
         if (comp.isNotEmpty()) {
             log("datalink: decoded ${comp.size} CompositePack records${storeTag(store)} " +
