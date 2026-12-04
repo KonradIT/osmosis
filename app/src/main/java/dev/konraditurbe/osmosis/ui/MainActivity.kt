@@ -70,7 +70,7 @@ import java.util.Locale
  * the GATT DUML channel, and stream decoded telemetry to the log. The self-test from Phase 0
  * still runs on launch to prove the DUML core on-device.
  */
-class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Listener {
+class MainActivity : AppCompatActivity(), OsmoScanner.Listener {
 
     private lateinit var grid: RecyclerView
     private var gridCols = 3   // current grid column count (3 portrait / 6 landscape); updated on rotation
@@ -108,7 +108,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
 
     private var btAdapter: BluetoothAdapter? = null
     private var scanner: OsmoScanner? = null
-    private var gattClient: GattClient? = null
+    @Volatile private var gattClient: GattClient? = null
     private var apJoiner: ApJoiner? = null
     private var connecting = false
 
@@ -207,6 +207,25 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
 
     /** `--ez nojoin true` — skip the WiFi join/bind and talk over whatever network is already default. */
     private var noJoin = false
+    private var legacyConnect = false
+
+    /** One timer per attempt, shared by the UI and the datalink worker. */
+    private class ConnectionTiming(val model: String, val fast: Boolean, private val log: (String) -> Unit) {
+        private val started = android.os.SystemClock.elapsedRealtime()
+        private var previous = started
+
+        @Synchronized fun mark(stage: String) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            log("CONNECT $stage mode=${if (fast) "fast" else "baseline"} attempt=$started " +
+                "stage_ms=${now - previous} total_ms=${now - started} camera=$model")
+            previous = now
+        }
+    }
+
+    private var connectTiming: ConnectionTiming? = null
+    private var ssidQuerySent = false
+    private var passwordQuerySent = false
+    private var ssidReceived = false
 
     /** Serial + tag read off the drone's identity beacon over BLE, handed to the datalink session. */
     private var bleDroneSerial: Pair<ByteArray, Int>? = null
@@ -389,6 +408,8 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         logLine("Osmosis $packageName started")
         selfTestDuml()
 
+        // Keep both timings in one build for hardware comparisons.
+        legacyConnect = intent?.getBooleanExtra("legacyconnect", false) == true
         // Test hooks: `--es pin <v>` overrides the pairing PIN; `--ez autoscan true` auto-starts
         // a scan (perms permitting) so device testing doesn't depend on tapping. Dormant otherwise.
         intent?.getStringExtra("pin")?.let { pinOverride = it; pairPin = it; logLine("pairPin set to \"$it\"") }
@@ -458,6 +479,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.hasExtra("legacyconnect")) legacyConnect = intent.getBooleanExtra("legacyconnect", false)
         val mac = intent.getStringExtra(CameraShortcuts.EXTRA_MAC) ?: return
         if (dev.konraditurbe.osmosis.rsdk.GpsSyncState.locked) {
             toast(getString(R.string.gps_active_select_blocked)); return
@@ -772,7 +794,10 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         runCatching { pendingSession?.close() }; pendingSession = null
         datalink?.close(); datalink = null
         apJoiner?.release(); apJoiner = null
-        gattClient?.disconnect(); gattClient?.close(); gattClient = null
+        val gatt = gattClient
+        gattClient = null
+        gatt?.disconnect(); gatt?.close()
+        connectTiming = null
         offloadMode = false; offloadTriggered = false; connecting = false
         // A stale datalinkStarted would make the next session's first join look like a rejoin and skip
         // startDatalink entirely, leaving the camera connected with no grid.
@@ -1050,12 +1075,24 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         connecting = true
         setConnectProgress(3) // tap → connecting
         logLine("OFFLOAD [$currentBrand] $offloadSsid (${device.address})")
+        connectTiming = ConnectionTiming(currentModel.name, currentModel.fastOffload && !legacyConnect, ::logLine)
+            .also { it.mark("started") }
+        ssidQuerySent = false
+        passwordQuerySent = false
+        ssidReceived = false
         // No wake broadcast here: an HCI snoop of Mimo waking a sleeping Nano showed it never
         // advertises. The sleeping camera keeps advertising ADV_IND itself, and Mimo simply connects
         // and drives it with DUML (0x00/0x2b -> pair -> 0x53/0x10). That's the sequence we follow in
         // onReady/onPaired. (DJI also documents a 'WKP' wake *broadcast*; an HCI snoop proved Mimo
         // never advertises, so it isn't used here — see MEDIA_PROTOCOL.md § "Waking a sleeping camera".)
-        val gc = GattClient(this, this)
+        lateinit var gc: GattClient
+        gc = GattClient(this, object : GattClient.Listener {
+            override fun onReady(gatt: GattClient) = onGattReady(gatt)
+            override fun onLog(s: String) = logLine(s)
+            override fun onNotification(sourceChar: java.util.UUID, raw: ByteArray, parsed: DjiMessage?) =
+                onGattNotification(gc, sourceChar, raw, parsed)
+            override fun onDisconnected() = onGattDisconnected(gc)
+        })
         gattClient = gc
         gc.connect(device)
     }
@@ -1195,7 +1232,27 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         pairingAlert?.dismiss(); pairingAlert = null
     }
 
-    private fun onPaired() {
+    private fun postForGatt(gatt: GattClient, delayMs: Long = 0, action: () -> Unit) {
+        main.postDelayed({
+            if (gattClient === gatt && offloadMode && !isFinishing && !isDestroyed) action()
+        }, delayMs)
+    }
+
+    private fun requestWifiSsid(gatt: GattClient, early: Boolean) {
+        if (offloadTriggered || ssidReceived || (early && ssidQuerySent)) return
+        ssidQuerySent = gatt.writeCommand(
+            dev.konraditurbe.osmosis.duml.OsmoCommands.wifiQuery(0x07, id = 0x8007)
+        )
+    }
+
+    private fun requestWifiPassword(gatt: GattClient, early: Boolean) {
+        if (offloadTriggered || (early && passwordQuerySent)) return
+        passwordQuerySent = gatt.writeCommand(
+            dev.konraditurbe.osmosis.duml.OsmoCommands.wifiQuery(0x0E, id = 0x800E)
+        )
+    }
+
+    private fun onPaired(gatt: GattClient) {
         // GATT notifications are dispatched straight off the BluetoothGattCallback, which is not
         // guaranteed to be the main thread — GattClient says as much, and `showPairingApproval` is
         // already posted for that reason. Everything below touches dialogs, animators and Activity
@@ -1208,28 +1265,34 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         // cancelling and reconnecting, which then took the silent already-paired path.
         if (Looper.myLooper() != Looper.getMainLooper()) {
             logLine("onPaired: hopping to main from \"${Thread.currentThread().name}\"")
-            main.post { onPaired() }
+            postForGatt(gatt) { onPaired(gatt) }
             return
         }
+        if (gattClient !== gatt) return
         dismissPairingApproval()
         if (!offloadMode || credsRequested) return
         credsRequested = true
+        connectTiming?.mark("ble_paired")
         logLine("Paired — running Mimo's post-pair sequence, then reading WiFi creds…")
         // Paced writes: fff5 is write-without-response, so back-to-back frames drop, and an immediate
         // one also races the pairing-approval ACK. Order + spacing mirror the Mimo HCI snoop:
         //   0x53/0x10 -> (creds) 0x07/0x07 -> 0x07/0x0e
         // 0x53/0x10 is the one that matters: the camera answers 01 00 00 00 and wakes.
         val c = dev.konraditurbe.osmosis.duml.OsmoCommands
-        main.postDelayed({ gattClient?.writeCommand(c.session5310()); logLine("sent 0x53/0x10 (wake)") }, 100)
+        postForGatt(gatt, 100) {
+            gatt.writeCommand(c.session5310())
+            logLine("sent 0x53/0x10 (wake)")
+        }
         if (currentModel.isDrone) DronePairing.sendBleSetup(
-            write = { f -> gattClient?.writeCommand(f) },
-            schedule = { delay, action -> main.postDelayed(action, delay) },
+            write = { f -> gatt.writeCommand(f) },
+            schedule = { delay, action -> postForGatt(gatt, delay, action) },
             log = ::logLine,
         )
-        main.postDelayed({ gattClient?.writeCommand(c.wifiQuery(0x07, id = 0x8007)) }, 900)
-        main.postDelayed({ gattClient?.writeCommand(c.wifiQuery(0x0E, id = 0x800E)) }, 1400)
-        main.postDelayed({
-            if (offloadTriggered) return@postDelayed
+        // These scheduled writes also recover from an unanswered early request.
+        postForGatt(gatt, 900) { requestWifiSsid(gatt, early = false) }
+        postForGatt(gatt, 1400) { requestWifiPassword(gatt, early = false) }
+        postForGatt(gatt, 4500) {
+            if (offloadTriggered) return@postForGatt
             val addr = currentAddress
             // A camera that has never been activated keeps its WiFi off — there is no AP to join and no
             // password that would help — and it says so itself, in the 0x00/0x32 state push read below.
@@ -1237,13 +1300,21 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             if (saysNotActivated()) {
                 logLine("Camera is ${activateStateName(activateState)} — it has never been activated, so it has no WiFi AP to join.")
                 showNotActivated()
-                return@postDelayed
+                return@postForGatt
             }
             when {
                 offloadPass.isNotEmpty() -> { logLine("No BLE creds — using the saved password."); maybeStartOffload() }
-                addr != null -> { logLine("No BLE creds — asking for the password."); promptPasswordFor(addr) { offloadPass = savedPassFor(addr); maybeStartOffload() } }
+                addr != null -> {
+                    logLine("No BLE creds — asking for the password.")
+                    promptPasswordFor(addr) {
+                        if (gattClient === gatt) {
+                            offloadPass = savedPassFor(addr)
+                            maybeStartOffload()
+                        }
+                    }
+                }
             }
-        }, 4500)
+        }
     }
 
     /** Parse a `[status:1][PackString]` reply (0x07/0x07 SSID, 0x07/0x0e password): status byte, then
@@ -1255,9 +1326,11 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         return String(p, 2, len, Charsets.US_ASCII)
     }
 
-    private fun maybeStartOffload() {
+    private fun maybeStartOffload(freshCredentials: Boolean = false) {
+        val gatt = gattClient ?: return
         if (!offloadMode || offloadTriggered) return
         offloadTriggered = true
+        connectTiming?.mark(if (freshCredentials) "ble_credentials_ready" else "credentials_fallback")
         setConnectProgress(28) // paired → waking the AP
         // The wake/AP now comes from the session sequence in onPaired() (0x00/0x2b to 0xF0, then
         // 0x53/0x10 to 0x1C). ConnectToWiFi (0x07/0x47) is NOT in Mimo's flow at all and correlated
@@ -1281,12 +1354,15 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         // VPN, gets captured, and still reaches the drone.
         if (noJoin) {
             logLine("OFFLOAD: --ez nojoin — skipping the WiFi join, using the current default network")
-            main.postDelayed({ startDatalink() }, 1500)
+            postForGatt(gatt, 1500) { startDatalink() }
             return
         }
-        // AP needs a few seconds to come up; the WifiNetworkSpecifier dialog keeps searching
-        // until it appears, so a modest delay before requesting the network is fine.
-        main.postDelayed({ promptWifiConsent(offloadSsid, offloadPass) }, 3000)
+        // Android can already search for the AP while it finishes waking. Keep the existing
+        // delay when using fallback credentials.
+        val ssid = offloadSsid
+        val password = offloadPass
+        if (connectTiming?.fast == true && freshCredentials) promptWifiConsent(ssid, password)
+        else postForGatt(gatt, 3000) { promptWifiConsent(ssid, password) }
     }
 
     /** Kick off the camera Wi-Fi join. Android's own WifiNetworkSpecifier consent popup is explanatory
@@ -1323,11 +1399,25 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         apJoiner?.release() // release any prior request so only one WiFi specifier is pending
         setConnectProgress(35) // requesting the WiFi join
         logLine("WiFi flow: ssid=\"$ssid\" passLen=${pass.length}")
+        if (connectTiming == null) {
+            connectTiming = ConnectionTiming(currentModel.name, currentModel.fastOffload && !legacyConnect, ::logLine)
+                .also { it.mark("started") }
+        }
+        val timing = connectTiming
+        timing?.mark("wifi_requested")
         datalinkStarted = false; wifiRejoins = 0; resumeDownloadOnRejoin = false
         cameraBindFailure = null; cameraUnreachable = false
-        val joiner = ApJoiner(this, object : ApJoiner.Listener {
+        lateinit var joiner: ApJoiner
+        joiner = ApJoiner(this, object : ApJoiner.Listener {
             override fun onLog(s: String) = logLine(s)
-            override fun onFailed(reason: String) { logLine(reason); main.post { onWifiJoinFailed() } }
+            override fun onFailed(reason: String) {
+                logLine(reason)
+                main.post {
+                    if (apJoiner !== joiner) return@post
+                    timing?.mark("wifi_join_failed")
+                    onWifiJoinFailed()
+                }
+            }
             // Both callbacks arrive on a ConnectivityManager thread; hop to main so the download /
             // AP-loss flags stay single-threaded and the check-and-set in onDownloadClicked is safe.
             override fun onNetwork(network: Network, link: LinkProperties?, bindFailure: BindFailure?) {
@@ -1339,6 +1429,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                     ?.firstOrNull { it.isDefaultRoute && it.gateway is java.net.Inet4Address }
                     ?.gateway?.hostAddress
                 main.post {
+                    if (apJoiner !== joiner) return@post
                     wifiUp = true
                     cameraBindFailure = bindFailure
                     // A second onAvailable is a rejoin. Do NOT re-run startDatalink: it would re-fetch
@@ -1352,6 +1443,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                         return@post
                     }
                     datalinkStarted = true
+                    timing?.mark("wifi_available")
                     setConnectProgress(58) // WiFi joined + bound
                     logLine("WiFi link: ip=${ip4?.hostAddress} gateway=$gateway")
                     startDatalink()
@@ -1359,6 +1451,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             }
             override fun onLost() {
                 main.post {
+                    if (apJoiner !== joiner) return@post
                     wifiUp = false
                     if (!offloadMode) return@post
                     // A rejoin restores HTTP for a grid that has a live session behind it. Here nothing
@@ -1391,6 +1484,10 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
      *  debug path can run it against whatever network is already current. */
     private fun startDatalink() {
                 val gen = datalinkGen.incrementAndGet()
+                val timing = connectTiming
+                val model = currentModel
+                val droneSerial = bleDroneSerial
+                timing?.mark("datalink_started")
                 Thread {
                     // Datalink port + poke come from the model AND brand: 10004/no-poke was only ever
                     // confirmed on the Xtra rebrand (own OUI EC:9E:EA), so a genuine DJI unit gets the
@@ -1402,8 +1499,12 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                         // flat DCF records instead of CompositePack, /v1 instead of /v2 (DroneSession).
                         // This is the only place in the app that decides which of the two it is.
                         val c: MediaSession =
-                            if (m.isDrone) DroneSession(::logLine, m.datalinkPort, bleDroneSerial)
-                            else CameraSession(::logLine, m.datalinkPort, m.tcpPoke)
+                            if (m.isDrone) DroneSession(::logLine, m.datalinkPort, droneSerial)
+                            else CameraSession(::logLine, m.datalinkPort, m.tcpPoke,
+                                fastOffload = timing?.fast == true && m.datalinkPort == model.datalinkPort,
+                                controlPlayback = m.controlPlayback,
+                                dockSd = m.dockSd,
+                                onConnectStage = { stage -> timing?.mark(stage) })
                         c.onStatus = { s -> main.post { onCameraStatus(s) } }
                         c.onFetchProgress = { fp -> setConnectProgress(60 + fp * 38 / 100) } // 60→98
                         // Publish before the fetch, not after: fetchFileList owns the next 10-20 s and
@@ -1423,16 +1524,16 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                     }
 
                     datalink?.close()
-                    var (dl, files) = open(currentModel)
+                    var (dl, files) = open(model)
                     if (superseded(dl)) return@Thread
                     if (!dl.handshakeOk) {
-                        val alt = currentModel.alternate()
-                        logLine("datalink: nothing answered on udp/${currentModel.datalinkPort} — trying udp/${alt.datalinkPort}")
+                        val alt = model.alternate()
+                        logLine("datalink: nothing answered on udp/${model.datalinkPort} — trying udp/${alt.datalinkPort}")
                         runCatching { dl.close() }
                         val retry = open(alt)
                         dl = retry.first; files = retry.second
                         if (dl.handshakeOk) logLine(
-                            "datalink: *** ${currentModel.name} actually speaks udp/${alt.datalinkPort} " +
+                            "datalink: *** ${model.name} actually speaks udp/${alt.datalinkPort} " +
                                 "(poke=${alt.tcpPoke}) — please report so the model table can be fixed ***"
                         )
                     }
@@ -1455,7 +1556,11 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                         fixed.groupBy { it.storage }.entries.sortedBy { it.key }
                             .joinToString(", ") { (s, list) -> "storage=$s (${list.size} files)" } +
                         (if (dl.moreAvailable) " · more on scroll" else ""))
-                    main.post { showGrid(fixed, reached = reached) }
+                    main.post {
+                        if (gen != datalinkGen.get()) return@post
+                        showGrid(fixed, reached = reached)
+                        timing?.mark(if (reached) "gallery_ready" else "datalink_failed")
+                    }
                 }.start()
     }
 
@@ -2164,7 +2269,9 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
 
     // ---- GattClient.Listener -----------------------------------------------
 
-    override fun onReady(gatt: GattClient) {
+    private fun onGattReady(gatt: GattClient) {
+        if (gattClient !== gatt) return
+        postForGatt(gatt) { connectTiming?.mark("ble_ready") }
         if (offloadMode) setConnectProgress(15) // GATT connected + services ready
         // Mimo opens with 0x00/0x2b `04 00` *before* pairing — it's the first thing it writes to a
         // sleeping camera (HCI snoop). Pairing follows a beat later so the two writes don't collide
@@ -2175,30 +2282,31 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             )
         )
         logLine("READY — sent session wake 0x00/0x2b[04 00] ok=$woke")
-        main.postDelayed({
+        postForGatt(gatt, 120) {
             val frame = dev.konraditurbe.osmosis.duml.OsmoCommands.setPairingPin(pairPin, identifier = pairIdentity())
-            val ok = gattClient?.writeCommand(frame) ?: false
+            val ok = gatt.writeCommand(frame)
             logLine("sent SetPairingPIN(pin=\"$pairPin\" id=\"${pairIdentity().take(8)}…\") ok=$ok")
-        }, 120)
+        }
         // The keepalive used to re-send SetPairingPIN every 2 s, which doubled as a retry if the
         // first write dropped (fff5 is write-without-response). Now that it pings 0x00/0x2b instead,
         // retry explicitly until the camera answers — but stop once paired, so we don't re-pair.
         for (delay in longArrayOf(2500, 5000)) {
-            main.postDelayed({
-                if (!credsRequested && lastPairStatus == -99 && gattClient != null) {
+            postForGatt(gatt, delay) {
+                if (!credsRequested && lastPairStatus == -99) {
                     logLine("pairing: no reply yet — re-sending SetPairingPIN")
                     // Must carry the SAME identity as the first attempt. This retry used to omit it and
                     // fall back to the camera default, so a dropped first write silently re-paired a
                     // drone under the wrong identity — and, for the rotation test, quietly undid it.
-                    gattClient?.writeCommand(
+                    gatt.writeCommand(
                         dev.konraditurbe.osmosis.duml.OsmoCommands.setPairingPin(pairPin, identifier = pairIdentity())
                     )
                 }
-            }, delay)
+            }
         }
     }
 
-    override fun onNotification(sourceChar: java.util.UUID, raw: ByteArray, parsed: DjiMessage?) {
+    private fun onGattNotification(gatt: GattClient, sourceChar: java.util.UUID, raw: ByteArray, parsed: DjiMessage?) {
+        if (gattClient !== gatt) return
         // The camera sends some messages as REQUESTS (flags=0x40) and drops us (~6s) if we don't
         // answer. Auto-reply with a matching response (flags=0xC0, swapped target, echoed id, a
         // single 0x00 "ok" byte). This is what keeps the paired BLE session alive.
@@ -2208,7 +2316,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             val respPayload = if (parsed.cmdSet == 0x00 && parsed.cmdId == 0x81)
                 dev.konraditurbe.osmosis.duml.OsmoCommands.APP_DEVICE_INFO else parsed.payload
             val resp = DjiMessage(respTarget, parsed.id, respType, respPayload).encode()
-            val ok = gattClient?.writeCommand(resp) ?: false
+            val ok = gatt.writeCommand(resp)
             val rk = (parsed.cmdSet shl 8) or parsed.cmdId
             if (reqSeen.add(rk)) {
                 logLine("REQ <- 0x%02x/%02x (flags40) -> responded ok=%s".format(parsed.cmdSet, parsed.cmdId, ok))
@@ -2219,9 +2327,17 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             // fresh camera pairs but never proceeds to WiFi/grid. (maybeStartOffload is idempotent.)
             if (parsed.cmdSet == 0x07 && parsed.cmdId == 0x46) {
                 logLine("PAIRING <- 0x07/46 APPROVED (req)  [${parsed.payload.toHex()}]")
-                onPaired()
+                onPaired(gatt)
             }
             return
+        }
+
+        // A successful wake reply lets the first credential read go out before the timer.
+        if (parsed?.cmdSet == 0x53 && parsed.cmdId == 0x10 && parsed.id == 0x8053 &&
+            parsed.flags and 0x80 != 0 && parsed.payload.contentEquals(byteArrayOf(1, 0, 0, 0))) {
+            postForGatt(gatt, 35) {
+                if (connectTiming?.fast == true && credsRequested) requestWifiSsid(gatt, early = true)
+            }
         }
 
         // Pairing/WiFi responses (CmdSet 0x07) are load-bearing — always log them in full.
@@ -2238,31 +2354,42 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                             else -> "status=0x%02x".format(status)
                         }
                         logLine("PAIRING <- 0x07/45 $meaning  [${p.toHex()}]")
-                        if (status == 0x02) main.post { showPairingApproval() }
+                        if (status == 0x02) postForGatt(gatt) { showPairingApproval() }
                     }
                     // onPaired() is load-bearing and idempotent (guarded by credsRequested) — call it on
                     // EVERY already-paired reply, not only when the status *changes*. Gating it on the
                     // log-dedup above wedged the next camera: lastPairStatus lingered at 0x01 from the
                     // previous session (teardown's disconnect+close cancels onDisconnected, so it never
                     // reset), so the new camera's identical 0x01 was skipped and offload never started.
-                    if (status == 0x01) onPaired()
+                    if (status == 0x01) onPaired(gatt)
                 }
                 0x46 -> {
                     logLine("PAIRING <- 0x07/46 APPROVED  [${p.toHex()}]")
-                    onPaired()
+                    onPaired(gatt)
                 }
                 0x47 -> logLine("WIFI <- 0x07/47 result  [${p.toHex()}]")
-                0x07 -> parseStatusPackString(p)?.takeIf { it.isNotEmpty() }?.let { // GetWifiSsid reply
-                    offloadSsid = it
-                    logLine("WIFI <- 0x07/07 SSID = \"$it\"")
+                0x07 -> parseStatusPackString(p)?.takeIf { it.isNotEmpty() }?.let { ssid ->
+                    postForGatt(gatt) {
+                        offloadSsid = ssid
+                        logLine("WIFI <- 0x07/07 SSID = \"$ssid\"")
+                        if (parsed.id == 0x8007 && parsed.flags and 0x80 != 0 && p[0].toInt() == 0) {
+                            ssidReceived = true
+                            if (connectTiming?.fast == true && credsRequested) {
+                                postForGatt(gatt, 35) { requestWifiPassword(gatt, early = true) }
+                            }
+                        }
+                    }
                 }
-                0x0E -> { // GetWifiPassword reply — never log the value, only its length
+                0x0E -> { // GetWifiPassword reply — only log its length.
                     val pass = parseStatusPackString(p)
                     if (!pass.isNullOrEmpty()) {
-                        offloadPass = pass
-                        currentAddress?.let { getSharedPreferences("osmosis", MODE_PRIVATE).edit().putString("pass_$it", pass).apply() }
-                        logLine("WIFI <- 0x07/0e password retrieved over BLE (${pass.length} chars)")
-                        maybeStartOffload()
+                        postForGatt(gatt) {
+                            offloadPass = pass
+                            currentAddress?.let { getSharedPreferences("osmosis", MODE_PRIVATE).edit().putString("pass_$it", pass).apply() }
+                            logLine("WIFI <- 0x07/0e password retrieved over BLE (${pass.length} chars)")
+                            val matched = parsed.id == 0x800E && parsed.flags and 0x80 != 0 && p[0].toInt() == 0
+                            maybeStartOffload(freshCredentials = matched && ssidReceived)
+                        }
                     } else logLine("WIFI <- 0x07/0e no password in reply")
                 }
                 else -> logLine("CMD07 <- 0x07/%02x  [%s]".format(parsed.cmdId, p.toHex()))
@@ -2308,11 +2435,12 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         }
     }
 
-    override fun onDisconnected() {
-        connecting = false
-        stopKeepalive()
-        lastPairStatus = -99
+    private fun onGattDisconnected(gatt: GattClient) {
         main.post {
+            if (gattClient !== gatt) return@post
+            connecting = false
+            stopKeepalive()
+            lastPairStatus = -99
             dismissPairingApproval()
             if (isFinishing || isDestroyed) return@post
             // A BLE drop before the grid is the normal control→WiFi handoff (status=8) — ignore it.

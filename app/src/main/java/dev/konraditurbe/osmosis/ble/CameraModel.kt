@@ -37,6 +37,12 @@ data class CameraModel(
     // Action 1 through 6, the Pocket 3, 4 and 4 Pro, and their Xtra rebadges, which inherit it from the
     // DJI twin in resolve(). Not the Nano (so not the Atto either), the 360 or the drones.
     val livestream: Boolean = false,
+    /** Startup pacing captured on the Osmo Nano and Xtra Edge Pro. */
+    val fastOffload: Boolean = false,
+    /** Give the Nano's dock time to mount by reading internal storage first. */
+    val dockSd: Boolean = false,
+    /** Mimo enters playback with SPECIAL Control on the Xtra Edge Pro. */
+    val controlPlayback: Boolean = false,
 ) {
     /** The SetPairingPIN token this device expects: a drone only releases WiFi creds to "DJI FLY". */
     val pairingToken: String get() = if (isDrone) "DJI FLY" else "osmo"
@@ -88,7 +94,7 @@ data class CameraModel(
             // 360-format (need Mimo to view), so it's parked regardless of transport.
             0x0017 to CameraModel("Osmo 360", wpa3 = true, rsdkDeviceId = 0xFF66),
             0x0018 to CameraModel("Osmo Action 6", verified = true, rsdkDeviceId = 0xFF55, livestream = true),
-            ID_OSMO_NANO to CameraModel("Osmo Nano", verified = true),
+            ID_OSMO_NANO to CameraModel("Osmo Nano", verified = true, fastOffload = true, dockSd = true),
             // It DOES broadcast mfr data. This said otherwise, copied from the reverse-engineered
             // Pocket 3 BLE library in reference/, which states it in four places. Our own captures say
             // no: 32 scan hits across TWO different units carry it, every one with model id 0x0020 in
@@ -158,6 +164,7 @@ data class CameraModel(
             return base.copy(
                 name = XTRA_NAMES[modelId] ?: if (isEdgePro) "Xtra Edge Pro" else "Xtra ${base.name}",
                 datalinkPort = 10004, tcpPoke = false, verified = isEdgePro, rsdkDeviceId = null,
+                fastOffload = isEdgePro, dockSd = false, controlPlayback = isEdgePro,
             )
         }
 
