@@ -12,8 +12,7 @@ import dev.konraditurbe.osmosis.core.MediaAddressing
  * render and its low-res proxy clip. So unlike the camera scheme there is nothing to derive, probe or
  * guess — the chain is exact.
  *
- * The Osmo Action 3 lists by index but serves its originals by path, so a record carries the [Route]
- * its camera uses; only [Route.V1] has the subtype renditions.
+ * Older Actions can carry a path in an indexed record. Only [Route.V1] has subtype renditions.
  */
 object DcfAddressing : MediaAddressing {
 

@@ -37,11 +37,10 @@ data class CameraModel(
     // Action 1 through 6, the Pocket 3, 4 and 4 Pro, and their Xtra rebadges, which inherit it from the
     // DJI twin in resolve(). Not the Nano (so not the Atto either), the 360 or the drones.
     val livestream: Boolean = false,
-    // Older Osmo Actions list their album as DCF descriptors instead of CompositePack paths, and Mimo
-    // 2.10.9 fetches their originals over a different HTTP route per model. See [LegacyActionAlbum].
+    // Older Osmo Actions use offset-based album pagination and may return DCF descriptors.
     val legacyAlbum: LegacyActionAlbum? = null,
 ) {
-    /** Action 2 serves indexed originals on `/v1?file_index=`; Action 3 serves them by path on `/v2`. */
+    /** The model determines the stores to query and which HTTP route to probe first. */
     enum class LegacyActionAlbum { ACTION_2, ACTION_3 }
 
     /** The SetPairingPIN token this device expects: a drone only releases WiFi creds to "DJI FLY". */

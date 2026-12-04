@@ -24,7 +24,7 @@ import java.util.Calendar
  * backing [all] whenever the filter, select mode, or the file set changes; headers are inserted on each
  * date change (the list arrives already sorted newest-first).
  *
- * Selection is keyed by the file's **path** (stable across filtering/pagination), not a grid position.
+ * Selection uses the file's media key, which stays stable across filtering and pagination.
  * Tapping a cell opens the preview via [onOpen]; in **select mode** a tap in the cell's top-right
  * quadrant toggles its download checkbox instead — except on burst/interval groups (many frames), which
  * always open the preview so the user can pick the frame there.
@@ -54,9 +54,9 @@ class MediaGridAdapter(
     /** Fired whenever the queued set changes, so the host can refresh a count/FAB. */
     var onQueueChanged: (() -> Unit)? = null
 
-    // path -> optional trim (null = whole file). Presence in the map = queued.
+    // Media key -> optional trim (null = whole file). Presence in the map = queued.
     private val selected = LinkedHashMap<String, TrimRange?>()
-    // path -> the specific burst frame the user chose (from the preview) instead of the group's lead.
+    // Media key -> the specific burst frame the user chose (from the preview) instead of the group's lead.
     private val selectedMember = HashMap<String, CameraFile>()
 
     private sealed class Row {
@@ -102,7 +102,7 @@ class MediaGridAdapter(
                 val a = old[o]; val b = newRows[n]
                 return when {
                     a is Row.Header && b is Row.Header -> a.label == b.label
-                    a is Row.Item && b is Row.Item -> a.file.path == b.file.path
+                    a is Row.Item && b is Row.Item -> a.file.mediaKey == b.file.mediaKey
                     else -> false
                 }
             }
@@ -191,7 +191,7 @@ class MediaGridAdapter(
 
         fun bind(f: CameraFile) {
             file = f
-            val queued = selected.containsKey(f.path)
+            val queued = selected.containsKey(f.mediaKey)
             check.visibility = if (selectMode || queued) View.VISIBLE else View.GONE
             check.isChecked = queued
             // favorite; burst/interval group; in-camera panorama (an ordinary .JPG, so only the record's
@@ -206,7 +206,7 @@ class MediaGridAdapter(
             loader.load(f.thumbUrlPath(), thumb)
             // A queued clip that carries a trim shows the scissors mark before its filename (compound
             // drawable, so it survives the async meta text update). Sized to the 10sp name row.
-            val trimmed = selected[f.path] != null
+            val trimmed = selected[f.mediaKey] != null
             if (trimmed) {
                 val d = androidx.core.content.ContextCompat.getDrawable(name.context, R.drawable.ic_trimmed)!!.mutate()
                 val s = (13 * name.resources.displayMetrics.density).toInt()
@@ -224,41 +224,39 @@ class MediaGridAdapter(
 
     // ---- queue / selection --------------------------------------------------
 
-    private fun rowIndexOfPath(path: String): Int =
-        rows.indexOfFirst { it is Row.Item && it.file.path == path }
+    private fun rowIndexOfKey(key: String): Int =
+        rows.indexOfFirst { it is Row.Item && it.file.mediaKey == key }
 
     private fun toggleQueue(f: CameraFile) {
-        if (selected.containsKey(f.path)) { selected.remove(f.path); selectedMember.remove(f.path) }
-        else selected[f.path] = null
-        rowIndexOfPath(f.path).takeIf { it >= 0 }?.let { notifyItemChanged(it) }
-        onQueueChanged?.invoke()
+        val key = f.mediaKey
+        setQueued(key, !isQueued(key))
     }
 
-    fun isQueuedPath(path: String): Boolean = selected.containsKey(path)
-    fun trimForPath(path: String): TrimRange? = selected[path]
-    fun fileForPath(path: String): CameraFile? = all.firstOrNull { it.path == path }
+    fun isQueued(key: String): Boolean = selected.containsKey(key)
+    fun trimFor(key: String): TrimRange? = selected[key]
+    fun fileForKey(key: String): CameraFile? = all.firstOrNull { it.mediaKey == key }
 
     /** Apply the preview's add/remove + optional trim; [member] is the exact burst frame to queue (else lead). */
-    fun setQueuedByPath(path: String, queued: Boolean, trim: TrimRange? = null, member: CameraFile? = null) {
+    fun setQueued(key: String, queued: Boolean, trim: TrimRange? = null, member: CameraFile? = null) {
         if (queued) {
-            selected[path] = trim
-            if (member != null) selectedMember[path] = member else selectedMember.remove(path)
+            selected[key] = trim
+            if (member != null) selectedMember[key] = member else selectedMember.remove(key)
         } else {
-            selected.remove(path); selectedMember.remove(path)
+            selected.remove(key); selectedMember.remove(key)
         }
-        val i = rowIndexOfPath(path)
+        val i = rowIndexOfKey(key)
         if (i >= 0) notifyItemChanged(i) else notifyDataSetChanged()
         onQueueChanged?.invoke()
     }
 
     /** Reflect a favorite toggle (from the grid long-press) on the ❤️ badge. */
-    fun setStarredByPath(path: String, starred: Boolean) {
-        val idx = all.indexOfFirst { it.path == path }
+    fun setStarred(key: String, starred: Boolean) {
+        val idx = all.indexOfFirst { it.mediaKey == key }
         if (idx < 0 || all[idx].starred == starred) return
         all[idx] = all[idx].copy(starred = starred)
         // A faved-only view may gain/lose this cell, so re-diff; otherwise just repaint its badge.
         if (favedOnly) { setRows(buildRows()); return }
-        val i = rowIndexOfPath(path).takeIf { it >= 0 } ?: return
+        val i = rowIndexOfKey(key).takeIf { it >= 0 } ?: return
         // Row.Item holds a COPY of the file taken when buildRows() ran, so updating `all` alone leaves
         // the bound row stale and notifyItemChanged repaints the same ❤️-less cell. Replace the row too.
         rows = rows.toMutableList().also { it[i] = Row.Item(all[idx]) }
@@ -267,11 +265,11 @@ class MediaGridAdapter(
 
     /** The filtered items in display order (no headers) — the list the preview swipes through. */
     fun visibleFiles(): List<CameraFile> = rows.mapNotNull { (it as? Row.Item)?.file }
-    fun visibleIndexOf(path: String): Int = visibleFiles().indexOfFirst { it.path == path }
+    fun visibleIndexOf(key: String): Int = visibleFiles().indexOfFirst { it.mediaKey == key }
 
     fun selectedEntries(): List<Pair<CameraFile, TrimRange?>> =
-        selected.entries.map { (selectedMember[it.key] ?: fileForPath(it.key)!!) to it.value }
-    /** The queue keys (cell paths) in the SAME order as [selectedEntries] — for mapping a job index back
+        selected.entries.map { (selectedMember[it.key] ?: fileForKey(it.key)!!) to it.value }
+    /** The queue keys in the SAME order as [selectedEntries] — for mapping a job index back
      *  to the cell to dequeue after a successful download. */
     fun selectedKeys(): List<String> = selected.keys.toList()
     fun selectedCount() = selected.size
@@ -279,13 +277,15 @@ class MediaGridAdapter(
     fun allFilesSnapshot(): List<CameraFile> = all.toList()
 
     /** Drop the given cells from the queue (called after they successfully download). */
-    fun dequeuePaths(paths: Collection<String>) {
+    fun dequeue(keys: Collection<String>) {
         var changed = false
-        for (p in paths) if (selected.containsKey(p)) { selected.remove(p); selectedMember.remove(p); changed = true }
+        for (key in keys) if (selected.containsKey(key)) {
+            selected.remove(key); selectedMember.remove(key); changed = true
+        }
         if (changed) { notifyDataSetChanged(); onQueueChanged?.invoke() }
     }
 
-    /** Append the next (older) page; queued set (path-keyed) is unaffected. New cells fade in via the diff. */
+    /** Append the next (older) page; queue is unaffected. New cells fade in via the diff. */
     fun append(more: List<CameraFile>) {
         if (more.isEmpty()) return
         all.addAll(more)
@@ -331,8 +331,9 @@ class MediaGridAdapter(
      *  non-burst cell. Bursts are skipped (they queue a specific frame via the preview). */
     fun selectAllVisible(select: Boolean) {
         for (r in rows) if (r is Row.Item && !r.file.isBurst) {
-            if (select) selected.putIfAbsent(r.file.path, null)
-            else { selected.remove(r.file.path); selectedMember.remove(r.file.path) }
+            val key = r.file.mediaKey
+            if (select) selected.putIfAbsent(key, null)
+            else { selected.remove(key); selectedMember.remove(key) }
         }
         notifyDataSetChanged()
         onQueueChanged?.invoke()

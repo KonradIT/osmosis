@@ -122,6 +122,10 @@ data class CameraFile(
     /** Action DCF descriptors carry a file type. Multiple segments can share one command index. */
     val isActionDcf: Boolean get() = isIndexed && mediaType >= 0
 
+    /** Stable across pagination and HTTP route changes. Action 2 can repeat filenames across mounts. */
+    val mediaKey: String
+        get() = if (isActionDcf) "action:$storage:$fileIndex:$segmentIndex:$mediaType" else path
+
     /**
      * The value a delete/favourite command addresses this file by: a path camera's manifest [handle],
      * or a DCF device's packed [fileIndex]. The two share a command (`0x00/0x28`, `0x02/0xbf`) and a

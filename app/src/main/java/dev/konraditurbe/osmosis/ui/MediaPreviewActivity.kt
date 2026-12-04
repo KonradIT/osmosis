@@ -275,8 +275,8 @@ class MediaPreviewActivity : AppCompatActivity() {
 
     /** Load whatever [file] currently points at — queue/trim state comes live from the grid (PreviewNav). */
     private fun loadCurrent() {
-        queued = dev.konraditurbe.osmosis.net.PreviewNav.isQueued?.invoke(file.path) ?: false
-        val t = dev.konraditurbe.osmosis.net.PreviewNav.trimFor?.invoke(file.path)
+        queued = dev.konraditurbe.osmosis.net.PreviewNav.isQueued?.invoke(file.mediaKey) ?: false
+        val t = dev.konraditurbe.osmosis.net.PreviewNav.trimFor?.invoke(file.mediaKey)
         trimStartMs = t?.startMs ?: -1L; trimEndMs = t?.endMs ?: -1L
         resTag = null
 
@@ -313,7 +313,7 @@ class MediaPreviewActivity : AppCompatActivity() {
     private fun commitQueue() {
         val member = if (groupPaths.isNotEmpty()) groupMember(selectedFrame) else null
         val trim = if (hasTrim()) TrimRange(trimStartMs, trimEndMs) else null
-        dev.konraditurbe.osmosis.net.PreviewNav.setQueued?.invoke(file.path, queued, trim, member)
+        dev.konraditurbe.osmosis.net.PreviewNav.setQueued?.invoke(file.mediaKey, queued, trim, member)
     }
 
     /**
@@ -355,7 +355,7 @@ class MediaPreviewActivity : AppCompatActivity() {
                     .setMessage(getString(R.string.sidecar_msg, sc.ext, humanSize(len)))
                     .setPositiveButton(android.R.string.yes) { _, _ ->
                         dev.konraditurbe.osmosis.net.PreviewNav.setQueued
-                            ?.invoke(sc.path, true, null, sc.copy(sizeBytes = len))
+                            ?.invoke(sc.mediaKey, true, null, sc.copy(sizeBytes = len))
                         Toast.makeText(this, getString(R.string.sidecar_added, sc.ext), Toast.LENGTH_SHORT).show()
                     }
                     .setNegativeButton(android.R.string.no, null)
@@ -367,7 +367,7 @@ class MediaPreviewActivity : AppCompatActivity() {
     /** Drop a companion when its parent is de-queued — silent, and a no-op if it was never added. */
     private fun dropSidecar() {
         val sc = shownFile().sidecarCandidate() ?: return
-        dev.konraditurbe.osmosis.net.PreviewNav.setQueued?.invoke(sc.path, false, null, null)
+        dev.konraditurbe.osmosis.net.PreviewNav.setQueued?.invoke(sc.mediaKey, false, null, null)
     }
 
     private fun humanSize(b: Long): String = when {

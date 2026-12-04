@@ -30,9 +30,6 @@ interface MediaSession {
     /** Another, older page is likely to exist — drives the grid's infinite scroll. */
     val moreAvailable: Boolean
 
-    /** Whether a listed original passed the session's HTTP check. Null if no check was needed. */
-    val httpServing: Boolean? get() = null
-
     /** Connect and return the newest page. Empty on failure. Blocking. */
     fun fetchFileList(ip: String): List<CameraFile>
 

@@ -216,63 +216,68 @@ object DcfRecords {
      * extension. Every boundary is checked before any file is returned.
      *
      * Tag 10 carries the segment sub-index and the duration in ms; tag 13 a filename, which a camera
-     * that lists by path supplies; tag 3 the favourite flag.
+     * may include; tag 3 carries the favourite flag and tag 12 carries the last-page bit.
      */
-    fun decodeActionDescriptors(blob: ByteArray): List<DcfRecord> {
-        if (blob.size < LIST_HEADER) return emptyList()
+    internal data class ActionPage(val records: List<DcfRecord>, val count: Int, val endOfList: Boolean)
+
+    internal fun decodeActionPage(blob: ByteArray): ActionPage? {
+        if (blob.size < LIST_HEADER) return null
         val count = u32(blob, 0)
         val declared = u32(blob, 4)
-        if (declared != blob.size.toLong()) return emptyList()
-        if (count !in 1..((declared - LIST_HEADER) / 18)) return emptyList()
+        if (declared != blob.size.toLong()) return null
+        if (count !in 0..((declared - LIST_HEADER) / 18)) return null
 
         val out = ArrayList<DcfRecord>()
+        var endOfList = false
         var off = LIST_HEADER
-        repeat(count.toInt()) {
-            if (blob.size - off < 18) return emptyList()
+        repeat(count.toInt()) { record ->
+            if (blob.size - off < 18) return null
             val next = off + 18 + u8(blob, off + 17)
-            if (next > blob.size) return emptyList()
+            if (next > blob.size) return null
             val index = u32(blob, off + 8)
-            if (!DcfIndex.isPlausible(index)) return emptyList()
+            if (!DcfIndex.isPlausible(index)) return null
             val type = u8(blob, off + 16)
             val video = type == MediaFileType.MOV || type == MediaFileType.MP4
-            if (video || type == MediaFileType.JPEG || type == MediaFileType.DNG) {
-                var seconds = if (video) u16(blob, off + 12) else 0
-                var segment = 0
-                var listedName: String? = null
-                var starred = false
-                var pos = off + 18
-                while (pos < next) {
-                    val tag = u8(blob, pos++)
-                    // DJI_FILE_LIST_EXT_TYPE. Unknown tags have no length field, so skip to
-                    // the next record rather than interpreting their payload as another tag.
-                    val length = when (tag) {
-                        1 -> 4  // video UUID
-                        2 -> 3  // photo type and group
-                        3 -> 1  // star
-                        4 -> 5  // video attributes
-                        5 -> 3  // group
-                        6, 7 -> 1
-                        8 -> 35 // packed EXIF
-                        10 -> 10 // misc video
-                        11 -> 23 // custom DCF metadata
-                        13 -> if (pos < next) 1 + u8(blob, pos) else return emptyList()
-                        14 -> 16 // file MD5
-                        else -> break
-                    }
-                    if (pos + length > next) return emptyList()
-                    if (tag == 3) starred = u8(blob, pos) == 1
-                    if (tag == 13) {
-                        val name = String(blob, pos + 1, length - 1, Charsets.UTF_8).trimEnd('\u0000')
-                            .removePrefix("/")
-                        if (listedFileName.matches(name)) listedName = name
-                    }
-                    if (tag == 10 && video) {
-                        segment = u16(blob, pos)
-                        val ms = u32(blob, pos + 2)
-                        if (ms > 0) seconds = (ms / 1000).toInt().coerceAtLeast(1)
-                    }
-                    pos += length
+            var seconds = if (video) u16(blob, off + 12) else 0
+            var segment = 0
+            var listedName: String? = null
+            var starred = false
+            var pos = off + 18
+            while (pos < next) {
+                val tag = u8(blob, pos++)
+                // DJI_FILE_LIST_EXT_TYPE. Unknown tags have no length field, so skip to
+                // the next record rather than interpreting their payload as another tag.
+                val length = when (tag) {
+                    1 -> 4  // video UUID
+                    2 -> 3  // photo type and group
+                    3 -> 1  // star
+                    4 -> 5  // video attributes
+                    5 -> 3  // group
+                    6, 7 -> 1
+                    8 -> 35 // packed EXIF
+                    10 -> 10 // misc video
+                    11 -> 23 // custom DCF metadata
+                    12 -> 1  // last page
+                    13 -> if (pos < next) 1 + u8(blob, pos) else return null
+                    14 -> 16 // file MD5
+                    else -> break
                 }
+                if (pos + length > next) return null
+                if (tag == 3) starred = u8(blob, pos) == 1
+                if (tag == 12 && record == count.toInt() - 1) endOfList = (u8(blob, pos) and 1) != 0
+                if (tag == 13) {
+                    val name = String(blob, pos + 1, length - 1, Charsets.UTF_8).trimEnd('\u0000')
+                        .removePrefix("/")
+                    if (listedFileName.matches(name)) listedName = name
+                }
+                if (tag == 10 && video) {
+                    segment = u16(blob, pos)
+                    val ms = u32(blob, pos + 2)
+                    if (ms > 0) seconds = (ms / 1000).toInt().coerceAtLeast(1)
+                }
+                pos += length
+            }
+            if (video || type == MediaFileType.JPEG || type == MediaFileType.DNG) {
                 out += DcfRecord(
                     fileIndex = index, sizeBytes = u32(blob, off + 4), durationSec = seconds,
                     mtimeEpoch = DcfIndex.fatToEpoch(u32(blob, off)), starred = starred,
@@ -283,8 +288,11 @@ object DcfRecords {
             }
             off = next
         }
-        return if (off == blob.size) out else emptyList()
+        return if (off == blob.size) ActionPage(out, count.toInt(), endOfList) else null
     }
+
+    fun decodeActionDescriptors(blob: ByteArray): List<DcfRecord> =
+        decodeActionPage(blob)?.records.orEmpty()
 
     private val listedFileName = Regex("""(?:DCIM/(?:[A-Za-z0-9_-]+/)*)?[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9]+""")
 

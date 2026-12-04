@@ -76,6 +76,24 @@ class ActionHttpMediaTest {
         }
     }
 
+    @Test fun `a later probe can verify v2 after the first pass finds no original`() {
+        val ready = java.util.concurrent.atomic.AtomicBoolean(false)
+        val requested = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val v2 = file.copy(dcfRoute = Route.V2).urlPath()
+        withCamera({ req ->
+            requested.add(req.path)
+            if (ready.get() && req.path == v2) req.reply(206, clip.copyOf(64), "bytes 0-63/512")
+            else req.reply(404, byteArrayOf(0))
+        }) { host ->
+            val probe = ActionHttpMedia(host) {}
+            val routes = listOf(Route.V1, Route.V2)
+            assertNull(probe.findRoute(listOf(file), routes))
+            ready.set(true)
+            assertEquals(Route.V2, probe.findRoute(listOf(file), routes))
+            assertEquals(listOf(file.urlPath(), v2, file.urlPath(), v2), requested.toList())
+        }
+    }
+
     @Test fun `a segmented original can be verified on v1 and resumed at the exact offset`() {
         val requested = java.util.concurrent.ConcurrentLinkedQueue<String>()
         withCamera({ req ->

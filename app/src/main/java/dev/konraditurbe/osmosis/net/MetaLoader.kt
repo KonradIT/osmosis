@@ -16,12 +16,13 @@ class MetaLoader(private val http: HttpClient) {
     private val cache = HashMap<String, String>()
 
     fun load(file: CameraFile, label: TextView, prefix: String) {
-        synchronized(cache) { cache[file.path] }?.let {
+        val key = file.mediaKey
+        synchronized(cache) { cache[key] }?.let {
             label.text = if (it.isEmpty()) prefix else "$prefix  $it"
             return
         }
         label.text = prefix
-        label.tag = file.path
+        label.tag = key
         exec.submit {
             // Everything from the DUML manifest — no network. Size (record marker-14) and, for videos,
             // duration in seconds (marker+26) are both decoded up front. The HTTP HEAD only survives as a
@@ -32,9 +33,9 @@ class MetaLoader(private val http: HttpClient) {
                 if (dur > 0) append(fmtDur(dur))
                 if (size > 0) { if (isNotEmpty()) append(" · "); append(fmtSize(size)) }
             }
-            synchronized(cache) { cache[file.path] = meta }
+            synchronized(cache) { cache[key] = meta }
             label.post {
-                if (label.tag == file.path) label.text = if (meta.isEmpty()) prefix else "$prefix  $meta"
+                if (label.tag == key) label.text = if (meta.isEmpty()) prefix else "$prefix  $meta"
             }
         }
     }

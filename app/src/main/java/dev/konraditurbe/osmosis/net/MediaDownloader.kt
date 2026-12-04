@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import dev.konraditurbe.osmosis.core.CameraFile
 import dev.konraditurbe.osmosis.core.TrimRange
 import dev.konraditurbe.osmosis.core.urlPath
+import dev.konraditurbe.osmosis.dcf.DcfIndex
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 
@@ -87,9 +88,13 @@ class MediaDownloader(
 
     private fun downloadOne(f: CameraFile, remote: Long, tick: (Long) -> Unit): Result {
         val resolver = context.contentResolver
-        // An older Action's DCF names repeat across stores and cards, so key its partial by index too.
-        val key = if (f.isActionDcf) "action_${f.fileIndex}:${f.segmentIndex}_${f.mtimeEpoch}_${f.sizeBytes}"
-            else "dl_" + f.path
+        // Keep the existing key when the packed index already identifies the mount. A camera
+        // returning a store-local index still needs distinct partials for SD and internal storage.
+        val key = if (f.isActionDcf) {
+            val actionIndex = if (f.storage == DcfIndex.storage(f.fileIndex))
+                f.fileIndex.toString() else "${f.storage}_${f.fileIndex}"
+            "action_$actionIndex:${f.segmentIndex}_${f.mtimeEpoch}_${f.sizeBytes}"
+        } else "dl_" + f.path
 
         var u = prefs.getString(key, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
         val tracked = u
