@@ -2,6 +2,7 @@ package dev.konraditurbe.osmosis.net
 
 import dev.konraditurbe.osmosis.duml.DjiMessage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -45,6 +46,30 @@ class DumlTransportTest {
         val w0 = (h[0].toInt() and 0xFF) or ((h[1].toInt() and 0xFF) shl 8)
         assertEquals(48, w0 and 0x3FFF)
         assertTrue("bit 15 is always set", (w0 and 0x8000) != 0)
+    }
+
+    @Test
+    fun `early handshake checks session length and checksum`() {
+        val accepted = DumlTransport.hex("09804b900000005201")
+        assertTrue(DumlTransport.matchesSessionHeader(accepted, 0x904b, 0))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted, 0x904c, 0))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted, 0x904b, 1))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted.copyOf(8), 0x904b, 0))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted.copyOf().also { it[7] = 0 }, 0x904b, 0))
+    }
+
+    @Test
+    fun `startup ACK matches the command endpoint and sequence`() {
+        val type = 0x8800c0
+        val seq = 0xeebb
+        val accepted = DjiMessage(0x0228, seq, type, byteArrayOf(0x18)).encode()
+        fun matches(raw: ByteArray) = DumlTransport.hasResponse(raw, 0, 0x88, 0x28, seq)
+        assertTrue(matches(accepted))
+        assertFalse(matches(DjiMessage(0x0228, seq - 1, type, byteArrayOf(0x18)).encode()))
+        assertFalse(matches(DjiMessage(0x0203, seq, type, byteArrayOf(0x18)).encode()))
+        assertFalse(matches(DjiMessage(0x0228, seq, 0x880040, byteArrayOf(0x18)).encode()))
+        assertFalse(matches(DjiMessage(0x0228, seq, type, byteArrayOf()).encode()))
+        assertFalse(matches(accepted.copyOf().also { it[11] = 0 }))
     }
 
     // ---- routing header ----------------------------------------------------------------------------

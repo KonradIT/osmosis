@@ -26,6 +26,9 @@ class CameraSession(
     log: (String) -> Unit,
     port: Int = 9004,
     tcpPoke: Boolean = true,
+    private val fastOffload: Boolean = false,
+    private val controlPlayback: Boolean = false,
+    private val onConnectStage: ((String) -> Unit)? = null,
 ) : DumlSession(log, port, tcpPoke, isDrone = false) {
 
     /**
@@ -294,16 +297,24 @@ class CameraSession(
      * Shared by [fetchFileList] and the delete flow — the delete re-runs this so it rides the same
      * fresh, in-window session the list does.
      */
-    private fun openAndRegister(ip: String, subscribe: Boolean = true): Boolean {
-        if (!openDatalink(ip)) return false
+    private fun openAndRegister(ip: String, subscribe: Boolean = true, initial: Boolean = false): Boolean {
+        val fast = initial && fastOffload
+        if (!openDatalink(ip, fast = fast, onStage = onConnectStage.takeIf { initial })) return false
 
         // Registration.
         sendDuml(0x00, 0x81, appDeviceInfo(), receiverType = 0x08, receiverId = 2, cmdType = 4)
-        recvAll(400); sendAck()
-        sendDuml(0x00, 0x88, APP_PRESENCE, receiverType = 0x08, receiverId = 1)
-        recvAll(400); sendAck()
-        sendDuml(0x03, 0xDA, hex("05ffffffff"), receiverType = 0x03, receiverId = 0)
-        recvAll(400); sendAck()
+        // Device info is itself a reply. Give it a short lead, then use the presence ACK to
+        // advance. A missing ACK still gets the original registration timeout.
+        if (fast) {
+            parseStatus(tx.recvUntil(50) { false })
+            sendAck()
+        } else {
+            recvAll(400); sendAck()
+        }
+        val presenceSeq = sendDuml(0x00, 0x88, APP_PRESENCE, receiverType = 0x08, receiverId = 1)
+        waitForStartupReply(400, 0x00, 0x88, 0x28, presenceSeq, fast)
+        val gimbalSeq = sendDuml(0x03, 0xDA, hex("05ffffffff"), receiverType = 0x03, receiverId = 0)
+        waitForStartupReply(400, 0x03, 0xDA, 0x03, gimbalSeq, fast)
         // Status subscriptions only feed the live pill; the delete session skips them to save ~4 s.
         if (subscribe) {
             // Back to back, like Mimo (all 80 of its frames inside 258 ms), then drain once. Waiting
@@ -313,18 +324,38 @@ class CameraSession(
             for ((i, p) in paramSubs.withIndex()) {
                 sendDuml(0x00, 0x99, subscription(p, subId), receiverType = 0x08, receiverId = 1)
                 subId++
-                if (i % 8 == 7) { recvAll(20); sendAck() }   // let the socket breathe, keep the ACKs flowing
+                if (i % 8 == 7) {
+                    if (fast) parseStatus(tx.recvUntil(20) { false }) else recvAll(20)
+                    sendAck()
+                }
                 onFetchProgress?.invoke(22 + (i * 20) / paramSubs.size)
             }
-            repeat(4) { recvAll(400); sendAck() }
+            if (fast) {
+                // Subscription updates can continue during clock sync and playback.
+                parseStatus(tx.recvUntil(150) { false })
+                sendAck()
+            } else {
+                repeat(4) { recvAll(400); sendAck() }
+            }
         }
+        if (initial) onConnectStage?.invoke("registered")
         return true
+    }
+
+    private fun waitForStartupReply(timeout: Long, set: Int, cmd: Int, from: Int, seq: Int, fast: Boolean) {
+        if (fast) {
+            parseStatus(tx.recvUntil(timeout) { DumlTransport.hasResponse(it, set, cmd, from, seq) })
+        } else {
+            recvAll(timeout)
+        }
+        sendAck()
     }
 
     /** Handshake + register + list. Socket stays open on success. Empty list on failure. */
     override fun fetchFileList(ip: String): List<CameraFile> {
-        if (!openAndRegister(ip)) return emptyList()
+        if (!openAndRegister(ip, initial = true)) return emptyList()
         runCatching { syncTime() }   // set the camera clock + timezone to the phone's, on every connect
+        onConnectStage?.invoke("clock_exchange_done")
         onFetchProgress?.invoke(50)
 
         // Enter playback BEFORE asking for the list.
@@ -338,7 +369,8 @@ class CameraSession(
         // make a moment later, it is idempotent, and [startKeepAlive] skips it when it already holds.
         // Runs on this thread, which is the session thread and the only one sending right now, so the
         // sequence-interleaving rule that puts this on the keep-alive thread still holds.
-        enterPlaybackConfirmed()
+        val inPlayback = enterPlaybackConfirmed()
+        onConnectStage?.invoke(if (inPlayback) "playback_ready" else "playback_unconfirmed")
 
         // No retry on an empty answer, deliberately. There WAS one, added for a log where a camera
         // handshook, streamed status and served no media across several connects — but the cause was
@@ -351,6 +383,7 @@ class CameraSession(
         // itself off and on. If a camera ever does wedge for some other reason, a log saying so beats a
         // retry that hides it — the sequence-channel mismatch is still reported by [openDatalink].
         val files = queryNewestPage()
+        onConnectStage?.invoke("first_page_decoded")
 
         // Seed lazy-pagination state: dedup set + one cursor per store, each the oldest handle in that
         // store's slice of this page. A store with nothing on it keeps its newest-page selector and
@@ -393,7 +426,8 @@ class CameraSession(
         sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, NEWEST_SD), receiverType = 0x01, receiverId = 0)
         val blob = java.io.ByteArrayOutputStream()
         storeEnded.clear(); unansweredPages = 0
-        collectPage(blob, NEWEST_INTERNAL, batches = 15, sdHold = true, internalHold = true) { batch, count, changed ->
+        onConnectStage?.invoke("first_page_requested")
+        collectPage(blob, NEWEST_INTERNAL, batches = 15, sdHold = true, internalHold = true, fast = fastOffload) { batch, count, changed ->
             holdPlayback()
             if (changed) log("datalink: $count files (batch $batch)")
             onFetchProgress?.invoke((55 + batch * 6).coerceAtMost(95))
@@ -410,7 +444,8 @@ class CameraSession(
      */
     private fun collectPage(
         blob: java.io.ByteArrayOutputStream, internalCursor: Long, batches: Int,
-        sdHold: Boolean, internalHold: Boolean, perBatch: (batch: Int, count: Int, changed: Boolean) -> Unit = { _, _, _ -> },
+        sdHold: Boolean, internalHold: Boolean, fast: Boolean = false,
+        perBatch: (batch: Int, count: Int, changed: Boolean) -> Unit = { _, _, _ -> },
     ) {
         val sd = transferByBatch(SD_QUERY_CTR, sdHold)
         val internal = transferByBatch(INTERNAL_QUERY_CTR, internalHold)
@@ -418,18 +453,70 @@ class CameraSession(
         var internalFrom = 0
         var lastCount = -1
         for (batch in 0 until batches) {
-            for (r in recvAll(800)) blob.write(r); sendAck()
+            val complete = if (fast && (!sd.released || internalAskedAt >= 0)) {
+                if (!sd.released) receiveListBatch(blob, SD_QUERY_CTR, 0)
+                else receiveListBatch(blob, INTERNAL_QUERY_CTR, internalFrom)
+            } else {
+                for (r in recvAll(800)) blob.write(r)
+                sendAck()
+                false
+            }
             val raw = blob.toByteArray()
             val count = distinctPaths(blob)
             perBatch(batch, count, count != lastCount)
             lastCount = count
-            if (!sd.released) stepTransfer(sd, batch, raw)
-            else if (internalAskedAt < 0) {
+            if (!sd.released) {
+                stepTransfer(sd, if (complete) maxOf(batch, 1) else batch, raw)
+                if (!fast || !sd.released) continue
+            }
+            if (internalAskedAt < 0) {
                 sendDuml(0x00, 0x26, listCmd(INTERNAL_QUERY_CTR, internalCursor), receiverType = 0x01, receiverId = 0)
                 internalAskedAt = batch
-                internalFrom = raw.size                    // frames before this belong to an earlier transfer
+                internalFrom = raw.size
             } else if (stepTransfer(internal, batch - internalAskedAt, raw, internalFrom)) break
         }
+    }
+
+    /** Keep the existing batch deadline for slow or empty replies. ACK sooner while data streams. */
+    private fun receiveListBatch(blob: java.io.ByteArrayOutputStream, ctr: Int, from: Int): Boolean {
+        repeat(4) {
+            var complete = false
+            tx.recvUntil(200) { packet ->
+                blob.write(packet)
+                // A final data chunk can close the batch. A control/state frame cannot.
+                complete = scanFrames(packet).any { (set, id, p) ->
+                    set == 0x00 && id == 0x27 && p.size > 10 && p[0].toInt() == 0x4A &&
+                        p[1].toInt() == 0x01 && (p[4].toInt() and 0xFF) == ctr &&
+                        p[3].toInt() and 0x10 != 0
+                } && hasCompleteList(blob.toByteArray(), ctr, from)
+                complete
+            }
+            if (complete) {
+                // The download window can advance in the status frame right after the last chunk.
+                tx.recvUntil(25) { packet -> blob.write(packet); tx.isPeerStatus(packet) }
+            }
+            sendAck()
+            if (complete || !tx.isOpen) return complete
+        }
+        return false
+    }
+
+    internal fun hasCompleteList(raw: ByteArray, ctr: Int, from: Int = 0): Boolean {
+        var next = 0
+        var last = false
+        val packets = if (from == 0) raw else raw.copyOfRange(from, raw.size)
+        for ((set, id, p) in scanFrames(packets)) {
+            if (set != 0x00 || id != 0x27 || p.size <= 10 || p[0].toInt() != 0x4A ||
+                p[1].toInt() != 1 || (p[4].toInt() and 0xFF) != ctr) continue
+            val index = (p[6].toInt() and 0xFF) or ((p[7].toInt() and 0xFF) shl 8)
+            if (index != next++ || last) return false
+            last = p[3].toInt() and 0x10 != 0
+        }
+        if (!last) return false
+        val body = manifestBytes(raw, requestCtr = ctr)
+        if (body.size < 4) return false
+        val declared = u32le(body, 0)
+        return declared in 1..COUNT_MAX.toLong() && countMediaPaths(body).toLong() == declared
     }
 
     /** A store's transfer for the batch-paced paths (~800 ms a step). */
@@ -1022,12 +1109,20 @@ class CameraSession(
         // Ask the camera before telling it anything. Playback is camera-wide and outlives our session,
         // so after a re-registration it is usually still in it — and on a body that refuses 0x02/0x0c
         // this saves three pointless refusals. Costs one drain when the mode really is off.
-        parseStatus(recvAll(120))
+        if (fastOffload) {
+            parseStatus(tx.recvUntil(120) { packet ->
+                scanFrames(packet).any { (set, id, p) -> set == 0x02 && id == 0x80 && p.size >= 13 }
+            })
+            sendAck()
+        } else {
+            parseStatus(recvAll(120))
+        }
         if (playbackReported == true) {
             playbackHeld = true
             log("datalink: playback mode already held (camera says so)")
             return true
         }
+        if (fastOffload && controlPlayback && enterPlaybackViaControl()) return true
         repeat(attempts) { n ->
             sendDuml(0x02, 0x0C, hex("01010001"), receiverType = 0x01, receiverId = 0)
             val deadline = System.nanoTime() + 900_000_000L
@@ -1049,14 +1144,14 @@ class CameraSession(
                         // A refusal is definitive. Re-sending a command the body does not implement
                         // costs a second an attempt and cannot start working, so switch route now.
                         log("datalink: playback refused (0x%02x) — trying 0x01/0x01".format(status))
-                        return enterPlaybackViaControl()
+                        return (!fastOffload || !controlPlayback) && enterPlaybackViaControl()
                     }
                 }
                 sendAck()
             }
         }
         // 0x02/0x0c did not move the camera. Try the other route before giving up.
-        if (enterPlaybackViaControl()) return true
+        if ((!fastOffload || !controlPlayback) && enterPlaybackViaControl()) return true
         // Not fatal — the browse still works, but the camera stays in capture (gimbal unfolded, and it
         // can still be recording), so say so rather than pretend we hold it.
         log("datalink: playback mode NOT confirmed after $attempts attempts — camera may still be in capture")
@@ -1080,7 +1175,7 @@ class CameraSession(
      * Teardown still sends `0x02/0x0c 01010000`, which a Pocket 3 ignores as harmlessly as the enter.
      */
     private fun enterPlaybackViaControl(): Boolean {
-        log("datalink: 0x02/0x0C did not move the camera — trying 0x01/0x01 (the Pocket 3 route)")
+        log("datalink: trying playback via 0x01/0x01")
         val prelude = hex("0300000000040000000701")
         val enter = hex("0000000000040000000401")
         val deadline = System.nanoTime() + 2_500_000_000L
@@ -1091,8 +1186,9 @@ class CameraSession(
             sendDuml(0x01, 0x01, if (sent < 6) prelude else enter,
                 receiverType = 0x01, receiverId = 0, cmdType = 0)
             sent++
-            val got = recvAll(50)
+            val got = if (fastOffload) tx.recvUntil(50) { false } else recvAll(50)
             parseStatus(got)
+            if (fastOffload) sendAck()
             if (playbackReported == true) {
                 playbackHeld = true
                 log("datalink: playback mode held via 0x01/0x01 (after $sent frames)")
@@ -2533,8 +2629,8 @@ class CameraSession(
         b.write(tzId.size); b.write(tzId)
         // Receiver 0x28 = (id 1 << 5) | type 0x08 — the system/RTC subsystem (same one 0x00/0x99
         // subscribes to). Mimo addresses SetTime here; the file/media receiver (0x01) silently drops it.
-        sendDuml(0x00, 0x6a, b.toByteArray(), receiverType = 0x08, receiverId = 1)
-        recvAll(300); sendAck()
+        val seq = sendDuml(0x00, 0x6a, b.toByteArray(), receiverType = 0x08, receiverId = 1)
+        waitForStartupReply(300, 0x00, 0x6a, 0x28, seq, fastOffload)
         log("datalink: time synced (UTC offset ${offMin}min), unix $nowSec")
     }
 

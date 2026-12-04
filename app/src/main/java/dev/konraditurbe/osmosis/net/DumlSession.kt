@@ -90,7 +90,12 @@ abstract class DumlSession(
      * sequence there. What comes next — camera registration or the drone's `0x51` open — is the
      * subclass's business.
      */
-    protected fun openDatalink(ip: String, onFirstPackets: ((List<ByteArray>) -> Unit)? = null): Boolean {
+    protected fun openDatalink(
+        ip: String,
+        fast: Boolean = false,
+        onStage: ((String) -> Unit)? = null,
+        onFirstPackets: ((List<ByteArray>) -> Unit)? = null,
+    ): Boolean {
         handshakeOk = false
         tx.open(ip)
 
@@ -105,20 +110,31 @@ abstract class DumlSession(
             }
         }
 
-        val reply = tx.handshake(handshakeFrame())
+        onStage?.invoke("udp_handshake_started")
+        val reply = tx.handshake(handshakeFrame(), immediate = fast)
         if (reply == null) { log("datalink: handshake FAILED on udp/$port"); tx.close(); return false }
         onHandshakeReply(reply)
         handshakeOk = true
         log("datalink: handshake OK on udp/$port")
+        onStage?.invoke("udp_handshake_ok")
         onFetchProgress?.invoke(8)
 
         // Drain heartbeats, learn the peer's channel, set our seq start.
-        repeat(5) { batch ->
-            val got = recvAll(400)
-            if (batch == 0) onFirstPackets?.invoke(got)
-            sendAck()
+        if (fast) {
+            for (batch in 0 until 5) {
+                val packets = tx.recvUntil(400, tx::isPeerStatus)
+                sendAck()
+                if (packets.lastOrNull()?.let(tx::isPeerStatus) == true) break
+            }
+        } else {
+            repeat(5) { batch ->
+                val got = recvAll(400)
+                if (batch == 0) onFirstPackets?.invoke(got)
+                sendAck()
+            }
         }
         tx.syncSeqToPeerChannel()
+        onStage?.invoke("udp_channel_ready")
         onFetchProgress?.invoke(16)
         // baseSeq is logged alongside the channel because the peer echoes it: seeing them equal is
         // expected, and seeing the channel differ from a base we now randomise is the first real

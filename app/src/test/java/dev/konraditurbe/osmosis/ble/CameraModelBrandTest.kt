@@ -34,11 +34,15 @@ class CameraModelBrandTest {
         assertEquals(10004, xtra.datalinkPort)
         assertFalse(xtra.tcpPoke)
         assertTrue(xtra.verified)
+        assertTrue(xtra.fastOffload)
+        assertTrue(xtra.controlPlayback)
 
         // Genuine DJI: DJI-standard config, now tester-confirmed on real hardware.
         assertEquals("Osmo Action 5 Pro", dji.name)
         assertEquals(9004, dji.datalinkPort)
         assertTrue(dji.tcpPoke)
+        assertFalse(dji.fastOffload)
+        assertFalse(dji.controlPlayback)
         assertTrue("a real Action 5 Pro browses + downloads on 9004 (tester-confirmed)", dji.verified)
     }
 
@@ -61,6 +65,9 @@ class CameraModelBrandTest {
         assertEquals(9004, nano.datalinkPort)
         assertTrue(nano.tcpPoke)
         assertTrue(nano.verified)
+        assertTrue(nano.fastOffload)
+        assertFalse(nano.controlPlayback)
+        assertFalse(CameraModel.resolve(0x0019, "XtraAtto-C2D8", Brand.XTRA).fastOffload)
     }
 
     @Test
