@@ -497,26 +497,20 @@ class DroneSession(
     private fun serialBody(serial: ByteArray) =
         byteArrayOf(0, 0, serialTag.toByte()) + serial + byteArrayOf(0)
 
-    /**
-     * Step 1 payloads, in the order they are tried. **None carries a serial** — which is what makes
-     * them safe to send before we know one.
-     *
-     * The five-byte body differs per aircraft: a Mavic 3 opens with `05 01 04 01 00` and a Mini 3 with
-     * `05 ff 04 02 00`. Both are captured traces; two bytes differ and there is no third capture to
-     * say how that generalises.
-     *
-     * They are **tried in turn rather than selected by model**, because the captures are of the
-     * datalink only and never show the aircraft's BLE advert — so we have no observed model id to
-     * key on, and taking one from elsewhere would put a guess in the one place a guess costs a whole
-     * session. Trying is cheap and self-evidencing: the aircraft answers a `0x51/0x08` challenge to
-     * the open it understands, and ignores the other. DJI Fly sends its own open twice regardless.
-     */
     /** Per-variant wait for a `0x51/0x08` challenge. Sized for the Mavic 3, the slowest observed. */
     private val OPEN_CHALLENGE_WAIT_MS = 2000L
 
+    /**
+     * Step 1 payloads. **None carries a serial** — which is what makes them safe to send before we
+     * know one.
+     *
+     * Pinned to the Mavic 3's: it is the only aircraft [dev.konraditurbe.osmosis.ble.CameraModel]
+     * routes here, so any other airframe's open would only ever be sent to a Mavic 3 that answered
+     * slowly. The body differs per aircraft — a Mini 3 opens with `05 ff 04 02 00` (PCAPdroid
+     * capture, 2026-08-09) — so a new drone needs its own open added alongside its model id.
+     */
     private val openRequests = listOf(
         "0501040100",   // Mavic 3 (hardware-verified end to end)
-        "05ff040200",   // Mini 3 (PCAPdroid capture, 2026-08-09)
     )
 
     /** Steps 3–5, all of which do need the serial the drone named in its step-2 challenge. */
@@ -578,15 +572,8 @@ class DroneSession(
                 bleSerial != null -> " (serial from BLE)"
                 else -> " (serial from the datalink beacon)"
             })
-            // How long to let a variant prove itself before trying the next.
-            //
-            // A Mini 3 challenges within ~10 ms (capture: open t=3.76, 0x51/0x08 t=3.77), which invites
-            // a short window — but a **Mavic 3 is slow**, and 700 ms was not enough: it answered its own
-            // correct variant only after we had already sent the other aircraft's. Harmless in that run,
-            // but it means sending an airframe a command meant for a different one on nothing better
-            // than a timing guess. Two seconds is the value already tuned elsewhere in this method for
-            // the Mavic's challenge; the cost is that a Mini 3 waits that long before its correct open,
-            // which is cheap next to getting the first one wrong.
+            // How long to let a variant prove itself. A **Mavic 3 is slow**: 700 ms was not enough for
+            // its challenge, so this uses the two seconds already tuned below for the same reply.
             val until = System.currentTimeMillis() + OPEN_CHALLENGE_WAIT_MS
             while ((seen51[0x08] ?: 0) == challengesBefore && System.currentTimeMillis() < until)
                 dronePump(100, sink)

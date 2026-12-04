@@ -33,7 +33,7 @@ class BleAdvertTest {
      */
     private val pocket4 = hex("210000be0000ee8dd9a000000000")
 
-    /** Nano shape: model 0x0019 at [0:2], then MAC, then a trailing byte. */
+    /** Nano shape: model 0x19 in byte 0, then MAC, then a trailing byte. */
     private val nano = hex("190000c25a8abdc2d803")
 
     /**
@@ -43,8 +43,8 @@ class BleAdvertTest {
      *     14 00 fa aa bb cc dd ee ff     classic 0x0014, then the MAC in advertised order
      *
      * Byte 2 is `0xfa` where the Nano's is `0x00`, which is the point of keeping it: the classic model
-     * id is a u16 LE at `[0:2]`, so anything that widened the read past two bytes to accommodate a new
-     * body would resolve this advert as garbage rather than as an Action 4.
+     * id is byte 0 alone, so anything that widened the read to accommodate a new body would resolve
+     * this advert as garbage rather than as an Action 4.
      */
     private val action4 = hex("1400faaabbccddeeff")
 
@@ -67,7 +67,7 @@ class BleAdvertTest {
         assertFalse("two stores were listed, so storage must stay resolved per file", m.singleSdStorage)
     }
 
-    /** The classic path must not regress: byte 1 is zero on every camera seen, so the u16 read holds. */
+    /** The classic path must not regress. */
     @Test
     fun `nano still resolves through the classic format`() {
         val d = BleAdvert.decode(nano)
@@ -153,6 +153,37 @@ class BleAdvertTest {
         assertFalse("its AP is WPA2, not WPA3", m.wpa3)
         assertFalse("the handle bit picks the mount; nothing is pinned", m.singleSdStorage)
         assertFalse("an Action 4 is not a drone", m.isDrone)
+    }
+
+    /**
+     * An Action 6 on firmware 01.06.01.37, verbatim from issue #61 (`OsmoAction6-cargo`,
+     * `9C:5A:8A:67:73:45`). Byte 1 is `0x01` — the first camera seen with it non-zero. The old u16
+     * read made that `0x0118`, which fell into the drone guess; the id is byte 0 alone.
+     *
+     *     18 01 fa 9c 5a 8a 67 73 45 00   classic 0x18, flag clear (payload[5] = 0x8a)
+     */
+    @Test
+    fun `action 6 on firmware 01_06_01_37 resolves to a camera, not a drone`() {
+        val d = BleAdvert.decode(hex("1801fa9c5a8a67734500"))
+        assertFalse(d.newFormat)
+        assertEquals(0x0018, d.modelId)
+        assertEquals("OsmoAction6", BleConstants.MODEL_NAMES[d.modelId])
+
+        val m = CameraModel.resolve(d.modelId, "OsmoAction6-cargo", Brand.DJI)
+        assertEquals("Osmo Action 6", m.name)
+        assertFalse(m.isDrone)
+        assertEquals("osmo", m.pairingToken)
+        assertEquals(9004, m.datalinkPort)
+        assertTrue(m.tcpPoke)
+        assertTrue(m.verified)
+    }
+
+    @Test
+    fun `byte 1 never changes the model id`() {
+        for (b1 in listOf("00", "01", "80", "ff")) {
+            assertEquals("byte 1 = $b1", 0x0014, BleAdvert.modelId(hex("14${b1}faaabbccddeeff")))
+        }
+        assertNull("a zero id stays no model, whatever byte 1 says", BleAdvert.modelId(hex("0001")))
     }
 
     @Test

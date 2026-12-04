@@ -10,8 +10,8 @@ package dev.konraditurbe.osmosis.ble
  * except by its BLE name.
  *
  * The selector is **bit 2 of payload byte 5**: set, and a 16-bit little-endian product type at bytes
- * [10:12] carries the model; clear (or the payload too short to hold one), and it is the classic id at
- * [0:2]. Offsets here are payload-relative — Android splits the company id off into the SparseArray
+ * [10:12] carries the model; clear (or the payload too short to hold one), and it is the classic id in
+ * byte 0. Offsets here are payload-relative — Android splits the company id off into the SparseArray
  * key — so anything quoting them against the raw advert, company id included, is two higher.
  *
  * An OsmoPocket4P payload, byte by byte:
@@ -19,7 +19,7 @@ package dev.konraditurbe.osmosis.ble
  * ```
  * index  0  1  2  3  4  5  6  7  8  9 10 11 12 13
  * value 00 00 00 ee 00 04 bd 6e 56 20 da 00 00 10
- *       \___/ classic id = 0     ^ flag  \___/ productType = 0x00da = 218
+ *       ^^ classic id = 0        ^ flag  \___/ productType = 0x00da = 218
  * ```
  */
 object BleAdvert {
@@ -92,15 +92,16 @@ object BleAdvert {
     }
 
     /**
-     * The classic id: payload bytes [0:2] little-endian.
+     * The classic id: payload byte 0, alone — DJI's own parser reads one byte.
      *
-     * Only the low byte actually varies; we keep the 16-bit read this app has always used, which
-     * agrees on every camera seen so far (byte 1 is zero on all of them) and avoids churning ids
-     * that are hardware-verified. Zero is not a model — it is what the new format leaves behind.
+     * Byte 1 is not the id's high byte (on the first Osmo Action, bytes 1–2 carry its pairing state).
+     * This app used to read a u16 at [0:2], which held only while byte 1 was zero: Action 6 firmware
+     * 01.06.01.37 sets it to `0x01`, and the camera read as `0x0118`. Zero is not a model — it is what
+     * the new format leaves behind.
      */
     private fun legacyModelId(payload: ByteArray): Int? {
-        if (payload.size < 2) return null
-        val id = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
+        if (payload.isEmpty()) return null
+        val id = payload[0].toInt() and 0xFF
         return if (id == 0) null else id
     }
 }

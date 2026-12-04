@@ -21,8 +21,8 @@ object BleConstants {
     fun isDjiCompanyId(cid: Int): Boolean =
         cid == DJI_COMPANY_ID || cid == DJI_COMPANY_ID_ALT || cid == DJI_COMPANY_ID_E5C0
 
-    // Model id: normally the first two manufacturer-payload bytes little-endian, but newer cameras
-    // leave those at zero and carry a product type further into the payload — see [BleAdvert], which
+    // Model id: normally the first manufacturer-payload byte, but newer cameras leave it at zero and
+    // carry a product type further into the payload — see [BleAdvert], which
     // folds both formats back into this one id space. Names here are for the scan log; offload
     // capabilities per model live in CameraModel. Nano/Action 5 Pro verified on hardware.
     val MODEL_NAMES: Map<Int, String> = mapOf(
@@ -40,6 +40,6 @@ object BleConstants {
         // (HG224), which corresponds to classic id 0x22.
         0x0022 to "OsmoPocket4Pro",
         0x0070 to "Mavic3",   // drone — offload confirmed end-to-end on hardware (see DroneSession)
-        0x007e to "Neo2",     // drone — never offloaded; datalink port unconfirmed
+        0x007e to "Neo2",     // drone — named for the log only; no profile, so it connects as unrecognized
     )
 }
