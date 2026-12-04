@@ -27,9 +27,10 @@ android {
         // v1.4.2 and 28 the published v1.4.3. 32 went out as the 1.5.1-rc1 tester build, 33 as
         // 1.5.1-rc2 (from time-sync-fixes, not this branch) and 34 as 1.5.1-rc3. 35 is 1.5.1-rc4 on
         // time-sync-fixes; 36-44 went out as 1.5.1-action1 through 1.5.1-action1.9 from
-        // support-osmo-action-1 (issue #32). 45 is the published v1.6.0, and its -action1.apk.
-        versionCode 45
-        versionName "1.6.0"
+        // support-osmo-action-1 (issue #32). 45 is the published v1.6.0, and its -action1.apk. 46 is
+        // the 1.6.1-rc1 tester build (issue #61).
+        versionCode 46
+        versionName "1.6.1-rc1"
     }
 
     signingConfigs {
