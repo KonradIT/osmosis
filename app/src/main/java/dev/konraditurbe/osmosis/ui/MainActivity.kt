@@ -1019,14 +1019,20 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
 
     private fun safeName(d: BluetoothDevice): String? = try { d.name } catch (_: SecurityException) { null }
 
-    private fun onCameraChosen(device: BluetoothDevice) {
+    private fun onCameraChosen(device: BluetoothDevice, unrecognizedConfirmed: Boolean = false) {
         if (dev.konraditurbe.osmosis.rsdk.GpsSyncState.locked) {
             toast(getString(R.string.gps_stop_before_browse))
             return
         }
         val cam = discovered[device.address]
-        currentBrand = Brand.of(device.address, cam?.name ?: safeName(device), djiCid = cam?.modelId != null)
-        currentModel = cam?.model ?: CameraModel.resolve(null, safeName(device), currentBrand)
+        val brand = Brand.of(device.address, cam?.name ?: safeName(device), djiCid = cam?.modelId != null)
+        val model = cam?.model ?: CameraModel.resolve(null, safeName(device), brand)
+        if (!model.recognized && !unrecognizedConfirmed) {
+            warnUnrecognized(device, cam?.name ?: safeName(device), cam?.modelId)
+            return
+        }
+        currentBrand = brand
+        currentModel = model
         currentModelId = cam?.modelId
         currentAddress = device.address
         offloadSsid = cam?.name ?: safeName(device) ?: "camera"
@@ -1036,6 +1042,22 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         // No up-front password prompt: the camera hands us the passphrase over BLE after pairing
         // (see onPaired). savedPassFor seeds the fallback for models that don't expose it.
         connectAndOffload(device)
+    }
+
+    /** Neither the advert id nor the name matched: the camera defaults are a guess, so say so first. */
+    private fun warnUnrecognized(device: BluetoothDevice, name: String?, modelId: Int?) {
+        val label = name ?: device.address
+        logLine("unrecognized model: $label (${device.address}) id=" +
+            (modelId?.let { "0x%04x".format(it) } ?: "none") + " — asking before connecting")
+        AlertDialog.Builder(this)
+            .setTitle(R.string.unrecognized_model_title)
+            .setMessage(getString(R.string.unrecognized_model_message, label))
+            .setNegativeButton(R.string.cancel) { _, _ -> logLine("unrecognized model: cancelled") }
+            .setPositiveButton(R.string.connect_anyway) { _, _ ->
+                logLine("unrecognized model: connecting anyway with the generic camera defaults")
+                onCameraChosen(device, unrecognizedConfirmed = true)
+            }
+            .show()
     }
 
     private fun connectAndOffload(device: BluetoothDevice) {

@@ -28,6 +28,11 @@
     <string name="bluetooth_off_message">Osmosis finds and pairs with your camera over Bluetooth. Turn it on to scan for cameras.</string>
     <string name="turn_on">Turn on</string>
 
+    <!-- Unrecognized model dialog -->
+    <string name="unrecognized_model_title">Unrecognized model</string>
+    <string name="unrecognized_model_message">Osmosis doesn\'t recognize %1$s. It will try the generic DJI Osmo camera settings, which may not connect or list any media. Drones other than the Mavic 3 aren\'t supported.\n\nIf it doesn\'t work, tap Save logs and open an issue on GitHub so this model can be added.</string>
+    <string name="connect_anyway">Connect anyway</string>
+
     <!-- Pairing approval dialog -->
     <string name="pairing_approval_title">Confirm pairing on %1$s</string>
     <string name="pairing_approval_message">Approve the pairing on the camera\'s screen.</string>
