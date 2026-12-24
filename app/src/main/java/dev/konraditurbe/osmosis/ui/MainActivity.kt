@@ -192,6 +192,13 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
     // datalink goes idle). Held open during browse/download; closed on a new offload / exit.
     private var datalink: MediaSession? = null
 
+    // What the last connect's fetchFileList threw, if it threw. An exception there means OUR code
+    // crashed on the camera's answer — the media list was answered and then lost, so blaming the
+    // card in the empty-list message would be wrong. Set in [startDatalink]'s catch, cleared on the
+    // next connect, and read by [showGrid] on every empty-grid render: the warning repeats until a
+    // fresh connect supersedes it, which is the point — the crash went unacknowledged in between.
+    @Volatile private var lastDatalinkError: String? = null
+
     // EVERY camera write goes through this one worker. They can each fall back to tearing the keep-alive
     // down and re-handshaking, so two running at once fight over the socket. Observed on an Xtra Edge Pro:
     // four deletes tapped in ~15 s ran on four threads, the first one's verify re-list re-opened the
@@ -1432,7 +1439,16 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                         // teardown has to be able to close this socket during it.
                         pendingSession = c
                         val f = runCatching { c.fetchFileList("192.168.2.1") }
-                            .getOrElse { logLine("datalink error: ${it.message}"); emptyList() }
+                            .getOrElse { t ->
+                                // Message alone is not enough: a 2026-12-19 log carried only
+                                // "length=16052; index=16052" — a runtime-level message that is not
+                                // even in this codebase — and there was no way to tell WHICH of the
+                                // decoder's bounds checks fired. Class + frames, while it is fresh.
+                                logLine("datalink error: ${t::class.java.name}: ${t.message}")
+                                t.stackTrace.take(15).forEach { logLine("    at $it") }
+                                lastDatalinkError = "${t::class.java.simpleName}: ${t.message}"
+                                emptyList()
+                            }
                         return c to f
                     }
 
@@ -1445,6 +1461,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
                     }
 
                     datalink?.close()
+                    lastDatalinkError = null
                     var (dl, files) = open(currentModel)
                     if (superseded(dl)) return@Thread
                     if (!dl.handshakeOk) {
@@ -1582,9 +1599,27 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             val st = currentStatus
             val usedMb = maxOf(st.sdTotalMb - st.sdFreeMb, 0) +
                 maxOf(st.internalTotalMb - st.internalFreeMb, 0)
-            if (usedMb > EMPTY_LIST_USED_MB) {
-                logLine("No media listed, yet the camera reports ${usedMb / 1024} GB in use — the " +
-                    "card may have been written by another camera, or may need formatting in this one.")
+            val crash = lastDatalinkError
+            if (crash != null) {
+                // The fetch threw: the camera answered the list and the app lost the answer. Whatever
+                // the storage report says, the card is not the thing that failed here — saying so is
+                // the difference between a user reconnecting and a user reformatting a full card.
+                logLine("No media listed, but the list read itself crashed (${crash}) — the camera " +
+                    "answered and the answer was lost inside the app. This is not the card: " +
+                    "reconnect, and send the log if it persists.")
+            } else if (usedMb > EMPTY_LIST_USED_MB) {
+                if (datalink?.staleSessionSuspected == true) {
+                    // Empty list AND the stale-session signature (and the in-fetchFileList re-handshake
+                    // already failed to clear it): the camera never answered the list query, so the
+                    // content is not the problem — the session is. Blaming the card here (the message
+                    // below) would send a user to reformat a full one.
+                    logLine("No media listed, yet the camera reports ${usedMb / 1024} GB in use — it may " +
+                        "still be holding a session from a previous connection and not answering the list " +
+                        "query. Reconnect; if it persists, power-cycle the camera.")
+                } else {
+                    logLine("No media listed, yet the camera reports ${usedMb / 1024} GB in use — the " +
+                        "card may have been written by another camera, or may need formatting in this one.")
+                }
             } else {
                 logLine("No media found on camera.")
             }

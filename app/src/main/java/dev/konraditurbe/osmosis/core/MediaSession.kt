@@ -30,6 +30,14 @@ interface MediaSession {
     /** Another, older page is likely to exist — drives the grid's infinite scroll. */
     val moreAvailable: Boolean
 
+    /**
+     * True when the device showed the stale-session signature: it handshook and pushes status, but
+     * counts sequences in a space of its own, as if still holding a session from a previous
+     * connection — and may then answer no command at all. Callers use it to explain an empty list
+     * ("reconnect / power-cycle") instead of blaming the media. Defaults to false.
+     */
+    val staleSessionSuspected: Boolean get() = false
+
 
     /** Connect and return the newest page. Empty on failure. Blocking. */
     fun fetchFileList(ip: String): List<CameraFile>
