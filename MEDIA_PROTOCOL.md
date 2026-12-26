@@ -136,7 +136,8 @@ Dock and charging bytes (`0x0D/0x02 @27`, `@32`) are Nano-specific. Voltage, cur
 | Osmo Pocket 3 | Still records carry `f6` (photo) / `c7` (panorama) before the `19 06` tag instead of `ff`/`fe`. |
 | Osmo Pocket 4 | Folds its gimbal in playback; `0x04/0x05` telemetry rate is unchanged. |
 | Osmo Pocket 4 | May need two `0x02/0x0c` attempts before it confirms playback. |
-| Osmo Pocket 4 / 3 | Can hold a session from a previous connection: handshake succeeds, media query never answered. Re-handshake or power-cycle. |
+| Osmo Pocket 4 / 3 / Action 5 Pro | Can hold a session from a previous connection: handshake succeeds, the peer counts sequences in its own space (logged as a sequence-channel mismatch), and no command is ever answered. Re-handshake or power-cycle. The camera clears the held session on a timeline of its own (observed: gone between ~9 and ~41 s after it went stale, 2026-12-19 Action 5 Pro logs), and a fresh socket alone does not reset it. The app therefore, on seeing the mismatch at the handshake reply, re-handshakes on a fresh socket up to 5 times with a growing backoff (0.5–8 s); if the peer is still stale afterwards it continues on it, and the empty-list recovery gate in `fetchFileList` stays as the backstop. |
+| Osmo Action 5 Pro | A list query can lose a UDP datagram in transit and answer with a slice missing its first chunk: the newest records are gone and the manifest's count header is garbage, so the page passes as complete ([§1](#1-get-media-list) note on the seq field). Detect via the chunk seq, re-ask the store once, and treat a corrupted page as "not a page" when paging. A second connection always listed everything. |
 | Action family | HTTP `404` / `500` during a long transfer are transient; retry with backoff. |
 
 ---
@@ -171,6 +172,16 @@ concatenate chunks in arrival order.
 | `+2` | `u16-LE`: low 12 bits = payload length, bit `0x1000` = final data chunk |
 | `+4` | request counter echoed from query `@4` |
 | `+6` | `u16-LE` seq, restarts per page |
+
+> [!NOTE]
+> **A lost UDP datagram is invisible to the manifest itself.** The u32 record count lives in the first
+> chunk, so losing it leaves a slice that opens mid-record — its "count" reads as garbage and any
+> header-plausibility check passes it as complete while the newest records are gone (observed on the
+> 2026-12-19 Action 5 Pro: `hdr=-1982433955`, 22 of 25 records, a second connection listed all 25).
+> The seq at `+6` is the only in-band integrity signal: it counts 0,1,2,… per answer, so a slice whose
+> first data chunk is not seq 0 (or whose seq skips) lost chunks on the wire and must be re-asked —
+> `CameraSession.seqDamage`, retried once by `retryUnusableStores`, which strips the damaged answer's
+> chunks so only the retry's bytes reach the decoder.
 
 > [!WARNING]
 > Select chunks by DUML command (`0x00/0x27`), not by the `4A 01` payload prefix. `4A 01` also

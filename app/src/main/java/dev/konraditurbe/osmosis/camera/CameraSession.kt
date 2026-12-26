@@ -170,8 +170,14 @@ class CameraSession(
      * [endMarker] is the `0c 01` TLV that sits immediately before the last record's `0d` name field in
      * every captured final page (xtra_13, oa4_6, oa6_*, op3_*) and in none of the full 45-record ones
      * (nano_45, oa4_45, op4_45) — Mimo's `isPageLastFile`. It is the camera saying "nothing older".
+     *
+     * [seqDefect] is what [seqDamage] found in the answer's chunk sequence, if anything: a slice that
+     * lost chunks on the wire. It is the defect [incomplete] cannot see — see there.
      */
-    internal class SliceInfo(val declared: Int, val records: Int, val endMarker: Boolean, val ended: Boolean) {
+    internal class SliceInfo(
+        val declared: Int, val records: Int, val endMarker: Boolean, val ended: Boolean,
+        val seqDefect: String? = null,
+    ) {
         /**
          * Fewer records than the header promised: the answer was truncated, not short.
          *
@@ -179,8 +185,17 @@ class CameraSession(
          * count at offset 0 — several fixtures (`oa4_6`, `nano_delete`, `op3_29`) and the live Xtra carry
          * a large non-count value there (`0x1310…`), which would otherwise read as "declared 300 million,
          * 41 arrived → truncated" on every page. A real page count never exceeds the records we asked for.
+         *
+         * It only fires on a *plausible* header, so it is blind to a slice that lost its FIRST chunk:
+         * the count header lives in that chunk, the reassembled slice opens with mid-record bytes, and
+         * the garbage they read as (`hdr=-1982433955` on the 2026-12-19 Action 5 Pro log) falls outside
+         * `1..COUNT_MAX` — the page passes as complete and the newest records are gone. [seqDefect] is
+         * the detector for that case; [corrupt] is what the retry and pagination paths gate on.
          */
         val incomplete: Boolean get() = declared in 1..COUNT_MAX && records < declared
+
+        /** The answer lost chunks on the wire ([seqDefect]): not a usable page, however it decodes. */
+        val corrupt: Boolean get() = seqDefect != null
     }
     private val lastSlices = HashMap<Int, SliceInfo>()
 
@@ -340,17 +355,65 @@ class CameraSession(
         // sequence-interleaving rule that puts this on the keep-alive thread still holds.
         enterPlaybackConfirmed()
 
-        // No retry on an empty answer, deliberately. There WAS one, added for a log where a camera
-        // handshook, streamed status and served no media across several connects — but the cause was
-        // ours: the tester tapped connect three times, each tap opened a datalink while the last was
-        // still live, and the camera was holding OUR previous session. Concurrent sessions are stopped
-        // at the source now, and no log since has contained an empty manifest.
-        //
-        // The retry could not tell "answered nothing" from "answered, and the card is empty", so its
-        // one live effect was to make an empty camera pay a re-registration and then be told to power
-        // itself off and on. If a camera ever does wedge for some other reason, a log saying so beats a
-        // retry that hides it — the sequence-channel mismatch is still reported by [openDatalink].
-        val files = queryNewestPage()
+        // A retry on an empty answer — but gated on the stale-session signature, not blind. The old
+        // ungated retry (removed once, see git history) could not tell "answered nothing" from
+        // "answered, and the card is empty", so a genuinely empty camera paid a re-registration and got
+        // told to power-cycle. The 2026-12-19 Action 5 Pro log is what the gate is for: the handshake
+        // lands, the peer counts sequences in its OWN space (holding a session from a previous
+        // connection), pushes status — and answers not a single command: playback entry refused by
+        // silence, both list queries silent, empty manifest over 333 GB of reported content, and the UI
+        // blaming the card. The mismatch is exactly the signature that appeared, so an empty list on a
+        // mismatched session gets the one thing the protocol docs say clears it — a fresh session
+        // (MEDIA_PROTOCOL.md, "Behavioural quirks": re-handshake or power-cycle). An empty camera that
+        // handshook cleanly never pays for this.
+        // A crash while collecting is not "the camera had nothing". The 2026-12-19 Action 5 Pro
+        // log shows a healthy session (base == channel, playback held) where the camera ANSWERED —
+        // `25 files (batch 0)` — and one millisecond later an exception (`length=16052; index=16052`,
+        // a runtime-level message: this codebase has no such string) aborted the fetch, so a list
+        // that had already arrived was lost and the grid showed nothing against 333 GB of report.
+        // One retry in a fresh session is the camera-side remedy for a wedged transfer, and the
+        // trace is logged because the message alone has never been enough to locate a throw. A
+        // second crash propagates: the caller logs it with frames and stops blaming the card.
+        var result = runCatching { queryNewestPage() }
+        if (result.isFailure) {
+            val err = result.exceptionOrNull()!!
+            log("datalink: list collection CRASHED (${err::class.java.name}: ${err.message}) — " +
+                "retrying once in a fresh session")
+            err.stackTrace.take(10).forEach { log("    at $it") }
+            tx.close()
+            if (openAndRegister(ip)) {
+                runCatching { syncTime() }
+                enterPlaybackConfirmed()
+                result = runCatching { queryNewestPage() }
+                if (result.isFailure)
+                    log("datalink: fresh session crashed the same way — the bytes themselves " +
+                        "trip the decoder")
+            } else {
+                log("datalink: fresh session FAILED to handshake — keeping the crash")
+            }
+        }
+        var files = result.getOrElse { throw it }
+        if (files.isEmpty() && sequenceSpaceMismatched()) {
+            // One more fresh session — but "once" means one more [openAndRegister], not one handshake:
+            // [openDatalink] above may already have run its full re-handshake ladder before it gave up
+            // and continued on the stale peer, and this call runs the ladder again. A camera that never
+            // clears can therefore cost two ladders (up to ~31 s of backoff) before the empty list
+            // stands. That is deliberate: the camera-clear windows observed on the Action 5 Pro run up
+            // to ~41 s and the first ladder covers only part of that. The UI message keys on the
+            // mismatch flag either way, so the card is never blamed for the wait.
+            log("datalink: empty list on a mismatched session — one more fresh session (stale session?)")
+            tx.close()
+            if (openAndRegister(ip)) {
+                runCatching { syncTime() }
+                enterPlaybackConfirmed()
+                files = queryNewestPage()
+                if (files.isEmpty() && sequenceSpaceMismatched())
+                    log("datalink: re-handshake landed on the mismatch again — the camera is holding the " +
+                        "old session; a power-cycle is the remaining option")
+            } else {
+                log("datalink: re-handshake FAILED — keeping the empty list")
+            }
+        }
 
         // Seed lazy-pagination state: dedup set + one cursor per store, each the oldest handle in that
         // store's slice of this page. A store with nothing on it keeps its newest-page selector and
@@ -398,7 +461,7 @@ class CameraSession(
             if (changed) log("datalink: $count files (batch $batch)")
             onFetchProgress?.invoke((55 + batch * 6).coerceAtMost(95))
         }
-        return collectStores(retrySdIfNotReady(blob))
+        return collectStores(retryUnusableStores(blob))
     }
 
     /**
@@ -499,7 +562,7 @@ class CameraSession(
         store !in storeEnded && (if (store == SD_STORE) sdCursor != NEWEST_SD else internalCursor != NEWEST_INTERNAL)
 
     /**
-     * Re-ask for the SD list when the first query came back with nothing.
+     * Re-ask for a store whose first answer is unusable: empty, or missing chunks on the wire.
      *
      * A store is not necessarily mounted the moment the camera confirms playback. An Osmo Nano with a
      * card in its dock answers the store-0 query `0x00/0x26` -> `d8` and opens an empty transfer, while
@@ -510,23 +573,53 @@ class CameraSession(
      * Rather than delay every load for the one camera that needs it, ask again once the first pass is
      * over — by then several seconds have gone by, which is the whole point. Costs one query, and only
      * on a camera that returned an empty SD slice (which is also the genuine no-card case).
+     *
+     * The corruption trigger is the same re-ask for a different failure: a lost UDP datagram makes a
+     * slice decode with its head (or a middle chunk) missing — see [seqDamage] and the
+     * `hdr=-1982433955` page on the 2026-12-19 Action 5 Pro log, where three newest SD records were
+     * gone and the page passed as complete. Only SD is re-asked when empty (an unpopulated internal
+     * store is normal and must not cost a query); either store is re-asked when its answer is corrupt.
+     * The damaged answer's data chunks are stripped from the blob afterwards, so the reassembled slice
+     * is the retry's alone — not garbage-head plus clean tail.
      */
-    private fun retrySdIfNotReady(blob: java.io.ByteArrayOutputStream): ByteArray {
+    private fun retryUnusableStores(blob: java.io.ByteArrayOutputStream): ByteArray {
         val first = blob.toByteArray()
-        if (manifestBytes(first, requestCtr = SD_QUERY_CTR).isNotEmpty()) return first
-        log("datalink: SD store answered empty — re-asking once (it may not have been mounted yet)")
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, NEWEST_SD), receiverType = 0x01, receiverId = 0)
-        val sd = transferByBatch(SD_QUERY_CTR)
-        for (batch in 0 until 6) {
-            for (r in recvAll(700)) blob.write(r); sendAck()
-            holdPlayback()
-            // Judge this query by its own frames: the blob still holds the first, empty answer.
-            if (!sd.released) stepTransfer(sd, batch, blob.toByteArray(), from = first.size)
+        val defects = LinkedHashMap<Int, String>()
+        for (ctr in listOf(SD_QUERY_CTR, INTERNAL_QUERY_CTR)) {
+            val defect = when {
+                manifestBytes(first, requestCtr = ctr).isEmpty() && ctr == SD_QUERY_CTR ->
+                    "answered empty (it may not have been mounted yet)"
+                else -> seqDamage(first, ctr)?.let { "corrupt — $it" }
+            }
+            if (defect != null) defects[ctr] = defect
         }
-        val again = blob.toByteArray()
-        val n = countMediaPaths(manifestBytes(again, requestCtr = SD_QUERY_CTR))
-        log("datalink: SD retry -> $n record(s)")
-        return again
+        if (defects.isEmpty()) return first
+        // Each retry's own frames start where the previous answer ended; the damaged chunks live
+        // before that mark and get stripped once the retries are in.
+        val marks = HashMap<Int, Int>()
+        for ((ctr, defect) in defects) {
+            val name = if (ctr == SD_QUERY_CTR) "SD" else "internal"
+            log("datalink: $name store $defect — re-asking once")
+            marks[ctr] = blob.size()
+            sendDuml(0x00, 0x26, listCmd(ctr, if (ctr == SD_QUERY_CTR) NEWEST_SD else NEWEST_INTERNAL),
+                receiverType = 0x01, receiverId = 0)
+            val t = transferByBatch(ctr)
+            for (batch in 0 until 6) {
+                for (r in recvAll(700)) blob.write(r); sendAck()
+                holdPlayback()
+                // Judge this query by its own frames: the blob still holds the first, unusable answer.
+                if (!t.released) stepTransfer(t, batch, blob.toByteArray(), from = marks[ctr]!!)
+            }
+            val again = blob.toByteArray()
+            // Judge the retry by its own frames only: the blob still holds the damaged answer, whose
+            // chunks would inflate the count until stripDamagedChunks removes them below.
+            val n = countMediaPaths(manifestBytes(again.copyOfRange(marks[ctr]!!, again.size), requestCtr = ctr))
+            val still = seqDamage(again, ctr, from = marks[ctr]!!)
+            log("datalink: $name retry -> $n record(s)" + (still?.let { " (still $it — keeping what arrived)" } ?: ""))
+        }
+        var out = blob.toByteArray()
+        for ((ctr, mark) in marks) out = stripDamagedChunks(out, ctr, mark)
+        return out
     }
 
     private fun listCmd(ctr: Int, cursor: Long): ByteArray =
@@ -568,9 +661,11 @@ class CameraSession(
                 sdList = true)
             val page = blob?.let { collectStores(it) } ?: emptyList()
             // A truncated slice is not a page: taking it would make the count rule call the library
-            // finished. Neither is one where a store that has older files answered with nothing. Re-ask
-            // in a fresh session instead, whose 800 ms windows give the camera room to finish.
-            val truncated = lastSlices.values.any { it.incomplete }
+            // finished. Neither is one whose chunks arrived damaged ([SliceInfo.corrupt]) — the head
+            // or a middle chunk is gone and the newest records with it. Nor is one where a store that
+            // has older files answered with nothing. Re-ask in a fresh session instead, whose 800 ms
+            // windows give the camera room to finish.
+            val truncated = lastSlices.values.any { it.incomplete || it.corrupt }
             val unanswered = unansweredStores(page)
             if (page.isNotEmpty() && !truncated && unanswered.isEmpty()) {
                 unansweredPages = 0
@@ -578,7 +673,7 @@ class CameraSession(
             }
             if (truncated || unanswered.isNotEmpty()) logPageEvidence(page, emptyList(), sdCursor, internalCursor)
             log("datalink: next page(inline) ${when {
-                truncated -> "TRUNCATED"
+                truncated -> "TRUNCATED/CORRUPT"
                 unanswered.isNotEmpty() -> "${unanswered.joinToString { storeName(it) }} UNANSWERED"
                 else -> "empty"
             }} — fresh-session fallback")
@@ -1609,8 +1704,13 @@ class CameraSession(
             val plStart = i + 11; val plLen = len - 13
             // Sub-header byte 4 echoes the counter from the request that asked for this chunk (our
             // requests put it at the same offset). That is what lets one blob be split back into the
-            // per-store answers it actually contains — see [collectStores].
-            val ctrOk = requestCtr == null || (raw[plStart + 4].toInt() and 0xFF) == requestCtr
+            // per-store answers it actually contains — see [collectStores]. A minimal frame sitting at
+            // the very end of the blob can end before this sub-header offset (seen on the Action 5 Pro:
+            // length=16018, index=16018), so guard the read — the loop only promises i+13 bytes. Such
+            // a frame is far too small to be a 0x27 chunk anyway (the plLen > 10 check below rejects
+            // it), so the guard changes nothing for frames we keep; it only stops the out-of-bounds read.
+            val ctrOk = requestCtr == null ||
+                (plStart + 4 < raw.size && (raw[plStart + 4].toInt() and 0xFF) == requestCtr)
             if (cmdSet == 0x00 && cmdId == 0x27 && ctrOk &&
                 plLen > 10 && (raw[plStart].toInt() and 0xFF) == 0x4A && (raw[plStart + 1].toInt() and 0xFF) == 0x01
             ) out.write(raw, plStart + 10, plLen - 10) // drop the 10-byte sub-header, keep the chunk
@@ -1661,11 +1761,14 @@ class CameraSession(
                 declared = if (bytes.size >= 4) u32le(bytes, 0).toInt() else -1,
                 records = countMediaPaths(bytes),
                 endMarker = hasEndMarker(bytes),
-                ended = (tally[ctr]?.get(0x03) ?: 0) > 0)
+                ended = (tally[ctr]?.get(0x03) ?: 0) > 0,
+                seqDefect = seqDamage(raw, ctr))
             lastSlices[if (ctr == SD_QUERY_CTR) SD_STORE else INTERNAL_STORE] = info
             lastAnswers[if (ctr == SD_QUERY_CTR) SD_STORE else INTERNAL_STORE] = answerState(raw, ctr)
             if (info.incomplete) log("datalink: $store slice TRUNCATED — header declares ${info.declared}" +
                 " records, ${info.records} arrived (end frame ${if (info.ended) "seen" else "missing"})")
+            if (info.corrupt) log("datalink: $store slice CORRUPT — ${info.seqDefect} — header reads" +
+                " ${info.declared}, ${info.records} record(s) arrived")
             return files
         }
         val sd = sliceOf(SD_QUERY_CTR)
@@ -1743,6 +1846,61 @@ class CameraSession(
             return (subs[0x03] ?: 0) > 0 || ((subs[0x04] ?: 0) > 0 && (subs[0x01] ?: 0) == 0)
         }
         return required.all { closed(it) } && tally.keys.all { closed(it) }
+    }
+
+    /**
+     * Damage in the chunk sequence of counter [ctr]'s answer: `null` when the stream is well-formed,
+     * else what is wrong with it. A data chunk's seq (sub-header u16 @6) counts the chunks of one
+     * answer and restarts at 0 per answer — measured on both Action 5 Pro captures (nano_45.bin:
+     * seq 0..16; xtra_13.bin: seq 0..3). A slice whose first data chunk does not carry seq 0 lost its
+     * head on the wire, and a slice whose seq skips lost a chunk mid-stream: the reassembled manifest
+     * then opens mid-record (garbage u32 "count" — see [SliceInfo.incomplete]) or drops records
+     * silently. This is the 2026-12-19 Action 5 Pro failure: one UDP datagram lost, the three newest
+     * SD records gone, and the page passing as complete because nothing else could see the defect.
+     *
+     * A run that restarts at a non-zero seq is NOT flagged — the wire-loss signature is the head, and
+     * a camera that never zeroes seq between answers would otherwise pay a re-query on every page.
+     *
+     * [from] skips the blob's earlier answers, so a retry's own frames can be judged on their own.
+     */
+    internal fun seqDamage(raw: ByteArray, ctr: Int, from: Int = 0): String? {
+        var prev = -1
+        var first = true
+        forEachListFrame(raw, from = from) { p ->
+            if ((raw[p + 4].toInt() and 0xFF) == ctr && (raw[p + 1].toInt() and 0xFF) == 0x01) {
+                val seq = (raw[p + 6].toInt() and 0xFF) or ((raw[p + 7].toInt() and 0xFF) shl 8)
+                if (first) {
+                    if (seq != 0) return "head lost (first chunk carries seq=$seq)"
+                    first = false
+                } else if (seq > prev + 1) return "chunk gap (seq $prev→$seq)"
+                prev = seq
+            }
+        }
+        return null
+    }
+
+    /**
+     * [raw] without the data-chunk frames of counter [ctr] that arrived before [before] — the answer
+     * [retryUnusableStores] just replaced. The replacement appends to the same blob, so without this
+     * the reassembled slice would open with the damaged answer's bytes and the retry's clean manifest
+     * after it: decodable (records are read by structure), but its u32 header would still be garbage.
+     * Start/end control frames are kept — they carry no manifest bytes.
+     */
+    internal fun stripDamagedChunks(raw: ByteArray, ctr: Int, before: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        var i = 0
+        while (i + 13 <= raw.size) {
+            if ((raw[i].toInt() and 0xFF) != 0x55) { out.write(raw[i].toInt()); i++; continue }
+            val len = ((raw[i + 1].toInt() and 0xFF) or ((raw[i + 2].toInt() and 0xFF) shl 8)) and 0x3FF
+            if (len < 13 || i + len > raw.size) { out.write(raw[i].toInt()); i++; continue }
+            val plStart = i + 11
+            val drop = len - 13 >= 10 && (raw[i + 9].toInt() and 0xFF) == 0x00 && (raw[i + 10].toInt() and 0xFF) == 0x27 &&
+                (raw[plStart].toInt() and 0xFF) == 0x4A && (raw[plStart + 1].toInt() and 0xFF) == 0x01 &&
+                (raw[plStart + 4].toInt() and 0xFF) == ctr && i < before
+            if (!drop) out.write(raw, i, len)
+            i += len
+        }
+        return out.toByteArray()
     }
 
     /** `0x00/0x27` reply frames in [raw] by request counter, then by `4A` subtype (0x04 start · 0x01 data · 0x03 end). */
@@ -1836,6 +1994,9 @@ class CameraSession(
 
     /** Test seam: what [collectStores] recorded about each store's answer on its last run. */
     internal fun lastSlicesForTest(): Map<Int, SliceInfo> = lastSlices.toMap()
+
+    /** Test seam: one store's [SliceInfo] from the last [collectStores] run, by store id (0 SD, 1 internal). */
+    internal fun lastSliceForTest(store: Int): SliceInfo? = lastSlices[store]
 
     /** Test seam: the `0c 01` end-of-list marker on a reassembled manifest (raw blob or bare manifest). */
     internal fun endMarkerForTest(rawBlob: ByteArray): Boolean = hasEndMarker(manifestBytes(rawBlob))
