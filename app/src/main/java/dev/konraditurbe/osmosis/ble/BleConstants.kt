@@ -21,25 +21,6 @@ object BleConstants {
     fun isDjiCompanyId(cid: Int): Boolean =
         cid == DJI_COMPANY_ID || cid == DJI_COMPANY_ID_ALT || cid == DJI_COMPANY_ID_E5C0
 
-    // Model id: normally the first two manufacturer-payload bytes little-endian, but newer cameras
-    // leave those at zero and carry a product type further into the payload — see [BleAdvert], which
-    // folds both formats back into this one id space. Names here are for the scan log; offload
-    // capabilities per model live in CameraModel. Nano/Action 5 Pro verified on hardware.
-    val MODEL_NAMES: Map<Int, String> = mapOf(
-        0x0006 to "OsmoAction",   // Action 1 — unconfirmed here, no hardware
-        0x0010 to "OsmoAction2",
-        0x0012 to "OsmoAction3",
-        0x0014 to "OsmoAction4",
-        0x0015 to "OsmoAction5Pro",
-        0x0017 to "Osmo360",
-        0x0018 to "OsmoAction6",
-        0x0019 to "OsmoNano",   // verified 2026-07-09: OsmoNano-C2D8 advertised model 0x0019
-        0x0020 to "OsmoPocket3",
-        0x0021 to "OsmoPocket4",
-        // Verified 2026-08-07: OsmoPocket4P-6E55 advertised the new format with product type 218
-        // (HG224), which corresponds to classic id 0x22.
-        0x0022 to "OsmoPocket4Pro",
-        0x0070 to "Mavic3",   // drone — offload confirmed end-to-end on hardware (see DroneSession)
-        0x007e to "Neo2",     // drone — never offloaded; datalink port unconfirmed
-    )
+    // The scan log can name unsupported devices without enabling a connection profile for them.
+    val MODEL_NAMES = CameraModel.scanNames + (0x007e to "Neo2")
 }

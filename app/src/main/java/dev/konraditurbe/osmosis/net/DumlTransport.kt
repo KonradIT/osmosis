@@ -108,6 +108,7 @@ class DumlTransport(
         } else DatagramSocket()
         sock.soTimeout = 200
         sessionId = Random.nextInt(0x1000, 0xFFFE)
+        udpSeq = 0
         // Fresh base per connect, 8-aligned — see [baseSeq]. camChannel starts here because until the
         // peer says otherwise, the only sequence space either side knows about is the one we proposed.
         baseSeq = Random.nextInt(0x1000, 0xF000) and 0xFFF8
@@ -122,27 +123,19 @@ class DumlTransport(
      * tells "no media" apart from "wrong UDP port for this device" and retries the alternate.
      */
     fun handshake(payload: ByteArray, attempts: Int = 20, immediate: Boolean = false): ByteArray? {
-        if (immediate) {
-            repeat(attempts) {
-                if (!isOpen) return null
-                sendRaw(0x00, payload)
-                val packets = recvUntil(350) { isSessionPacket(it, 0x00) }
-                packets.lastOrNull()?.takeIf { isSessionPacket(it, 0x00) }?.let { return it }
-            }
-            return null
-        }
+        fun accepted(packet: ByteArray) = packet.size >= 8 && packet[6].toInt() == 0x00
         repeat(attempts) {
+            if (!isOpen) return null
             sendRaw(0x00, payload)
-            for (r in recvAll(350)) if (r.size >= 8 && (r[6].toInt() and 0xFF) == 0x00) return r
+            val replies = if (immediate) recvUntil(350, ::accepted) else recvAll(350)
+            replies.firstOrNull(::accepted)?.let { return it }
         }
         return null
     }
 
-    private fun isSessionPacket(packet: ByteArray, type: Int): Boolean =
-        matchesSessionHeader(packet, sessionId, type)
-
     fun isPeerStatus(packet: ByteArray): Boolean =
-        packet.size == 34 && (packet[8] != 0.toByte() || packet[9] != 0.toByte()) && isSessionPacket(packet, 0x01)
+        packet.size == 34 && (packet[8] != 0.toByte() || packet[9] != 0.toByte()) &&
+            matchesSessionHeader(packet, sessionId, type = 0x01)
 
     /**
      * Start our send sequence at the peer's channel + 8, once heartbeats have taught us the channel.
@@ -257,7 +250,7 @@ class DumlTransport(
 
     fun recvAll(durationMs: Long): List<ByteArray> = receive(durationMs, null)
 
-    /** Receive from the camera until a packet completes the current step or the deadline passes. */
+    /** Receive valid packets for this session until a step completes or its deadline passes. */
     fun recvUntil(durationMs: Long, complete: (ByteArray) -> Boolean): List<ByteArray> =
         receive(durationMs, complete)
 
@@ -282,11 +275,13 @@ class DumlTransport(
                     sock.receive(p)
                 } catch (_: java.net.SocketTimeoutException) {
                     continue
-                } catch (_: java.net.SocketException) {
+                } catch (_: java.io.IOException) {
                     break
                 }
                 if (complete != null && (p.address != peer || p.port != port)) continue
                 val data = p.data.copyOf(p.length)
+                // Never let an old session advance an early wait or overwrite the new channel.
+                if (complete != null && !matchesSessionHeader(data, sessionId)) continue
                 out.add(data)
                 if (data.size >= 10) {
                     val ch = (data[8].toInt() and 0xFF) or ((data[9].toInt() and 0xFF) shl 8)
@@ -402,11 +397,11 @@ class DumlTransport(
                     (raw[i + 9].toInt() and 0xFF) == set && (raw[i + 10].toInt() and 0xFF) == cmd
             }
 
-        internal fun matchesSessionHeader(packet: ByteArray, sessionId: Int, type: Int): Boolean {
+        internal fun matchesSessionHeader(packet: ByteArray, sessionId: Int, type: Int? = null): Boolean {
             if (packet.size < 8) return false
             val length = (packet[0].toInt() and 0xFF) or ((packet[1].toInt() and 0x3F) shl 8)
             val session = (packet[2].toInt() and 0xFF) or ((packet[3].toInt() and 0xFF) shl 8)
-            if (length != packet.size || session != sessionId || packet[6].toInt() != type) return false
+            if (length != packet.size || session != sessionId || (type != null && packet[6].toInt() != type)) return false
             var checksum = 0
             for (i in 0..6) checksum = checksum xor (packet[i].toInt() and 0xFF)
             return checksum == (packet[7].toInt() and 0xFF)

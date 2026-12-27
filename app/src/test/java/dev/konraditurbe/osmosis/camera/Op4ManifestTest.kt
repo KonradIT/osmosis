@@ -16,7 +16,7 @@ import org.junit.Test
  */
 class Op4ManifestTest {
 
-    private fun decode() = CameraSession(log = {}, port = 9004, tcpPoke = true)
+    private fun decode() = CameraSession(log = {})
         .decodeCompositeForTest(
             javaClass.classLoader!!.getResourceAsStream("manifests/op4_45.bin")!!.readBytes()
         )

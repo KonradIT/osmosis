@@ -18,7 +18,7 @@ import org.junit.Test
  */
 class VideoFormatIndexTest {
 
-    private val dl = CameraSession({}, 9004, true)
+    private val dl = CameraSession(log = {})
 
     private fun res(hex: String) = dl.resolutionForIndex(hex.toInt(16))
 

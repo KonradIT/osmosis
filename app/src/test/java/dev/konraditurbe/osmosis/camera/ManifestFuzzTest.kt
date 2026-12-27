@@ -31,7 +31,7 @@ class ManifestFuzzTest {
         "op3_15.bin", "op3_29.bin", "op4_45.bin", "mini3_21.bin",
     )
 
-    private fun session() = CameraSession(log = {}, port = 9004, tcpPoke = true)
+    private fun session() = CameraSession(log = {})
 
     /** A file that would be offered for deletion whose handle the fit does not vouch for. */
     private fun unsafe(files: List<dev.konraditurbe.osmosis.core.CameraFile>) =

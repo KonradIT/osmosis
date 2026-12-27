@@ -33,9 +33,9 @@ class PhotoHandleTest {
         return out
     }
 
-    private fun check(camera: String, port: Int, poke: Boolean) {
+    private fun check(camera: String) {
         val blob = fixture(camera)
-        val files = CameraSession({}, port, poke).decodeCompositeForTest(blob)
+        val files = CameraSession(log = {}).decodeCompositeForTest(blob)
         val valid = markerHandles(blob).map { it.second }.toSet()
         val photos = files.filter { it.isImage }
         assertEquals("fixture should hold photos", true, photos.isNotEmpty())
@@ -60,7 +60,7 @@ class PhotoHandleTest {
             photos.count { it.handle == 0L })
     }
 
-    @Test fun `nano photos never borrow another file's handle`() = check("nano_delete", 9004, true)
+    @Test fun `nano photos never borrow another file's handle`() = check("nano_delete")
 
-    @Test fun `xtra photos never borrow another file's handle`() = check("xtra_delete", 10004, false)
+    @Test fun `xtra photos never borrow another file's handle`() = check("xtra_delete")
 }

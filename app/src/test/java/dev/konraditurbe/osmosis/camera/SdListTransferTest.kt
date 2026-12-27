@@ -18,7 +18,7 @@ import org.junit.Test
  */
 class SdListTransferTest {
 
-    private val s = CameraSession(log = {}, port = 9004, tcpPoke = true)
+    private val s = CameraSession(log = {})
 
     private fun raw(fixture: String): ByteArray =
         javaClass.classLoader!!.getResourceAsStream("manifests/$fixture")!!.readBytes()

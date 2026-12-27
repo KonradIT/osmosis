@@ -13,19 +13,21 @@ the DUML datalink → fetch thumbnails/files over HTTP.**
 
 ## 1. Device identification (BLE advertisement)
 
-The camera is found by a BLE scan on service `fff0` + its manufacturer data. The **model byte** (not
-the brand) decides the datalink port and WiFi security.
+Osmosis scans without a hardware filter. The **brand** selects the camera datalink. The **model**
+provides capabilities such as storage layout and WiFi security. A known advertisement id takes
+precedence over the local name because users can rename their cameras.
 
 | model | BLE name | model byte | notes |
 |-------|----------|-----------|-------|
 | Osmo Nano | `OsmoNano-XXXX` | `0x19` | DJI mfr id `0x08AA`; adv payload `19 00 00 <6-byte MAC> 03` |
-| Xtra Edge Pro / Action 5 Pro | `XtraEdgePro-XXXX` | `0x15` | Xtra OUI `EC:9E:EA`, company id `0xAAF7` (vs DJI `0xAA08`) |
+| Xtra Edge Pro | `XtraEdgePro-XXXX` | `0x15` | Xtra OUI `EC:9E:EA`, company id `0xF7AA` (wire bytes `aa f7`) |
 | Osmo 360 | `Osmo360-XXXX` | `0x17` | *inferred*; WPA3 AP |
-| Osmo Pocket 3 | (BLE local name only) | `0x20` | *inferred*; broadcasts no mfr data |
+| Osmo Pocket 3 | `OsmoPocket3-XXXX` | `0x20` | Classic manufacturer data observed on two units |
 
-The Xtra brand is a covert DJI shell company; the Edge Pro is a rebadged Action 5 Pro on DJI firmware
-(confirmed by string/dexdump sweep of its app in `reference/xtra/` + live traffic). It resolves by its
-model byte to the Action 5 Pro profile, so a DJI-branded Action 5 would behave identically.
+The Edge Pro and DJI Action 5 Pro share a model id. The Xtra OUI or name distinguishes the
+brand even when the manufacturer data uses a DJI company id. If the id is missing or unknown,
+the local name selects the same catalog entry. For example, `XtraMuse` selects the Pocket 3
+hardware features and the Xtra datalink.
 
 ---
 
@@ -231,17 +233,17 @@ HEAD supported (Content-Length) ; Range supported (206 partial)
 
 ## 7. Media list over the DUML datalink (UDP)
 
-The manifest is a DUML `0x00/0x26` request → `0x00/0x27` response over a **UDP datalink**. The port is
-model-dependent:
+The manifest is a DUML `0x00/0x26` request → `0x00/0x27` response over a **UDP datalink**.
 
-| model | datalink | poke |
+| brand | datalink | setup |
 |-------|----------|------|
-| Osmo Nano | **UDP 9004** | TCP-7001 pre-poke, then UDP handshake |
-| Xtra Edge Pro / Action 5 Pro | **UDP 10004** | none (TCP 7001 refused; no 9004) |
+| DJI Osmo | **UDP 9004** | TCP 7001 poke, then UDP handshake |
+| Xtra | **UDP 10004** | UDP handshake directly |
 
-The handshake payload is **identical** across models (`…seed… 64 00 64 00 c0 05 …`); only the port
-differs. So the client tries the handshake on 9004 **and** 10004 and runs the file-list flow on
-whichever answers.
+In `mimo_nano_delete.pcap` and `xtra_bulk_delete_2026-08-20.pcap` the 40-byte handshake
+payloads match after the two-byte base sequence. Both start with the same DUML commands
+(`00/2b`, `00/88`, `03/da`, `00/74`). Osmosis retries the other camera profile once if the
+first handshake gets no reply. An empty media list after a successful handshake ends the search.
 
 ### 7a. UDP wire format
 
@@ -254,10 +256,10 @@ UDP pkt = [8B udp hdr][12B routing hdr][DUML frame]
            camera_channel = heartbeat routing[8:10]
 ```
 
-### 7b. Flow (Nano; the Action 5 is the same minus the TCP poke, on 10004)
+### 7b. Camera flow
 
 ```
-TCP7001 poke -> UDP handshake (40B payload) -> drain heartbeats / learn channel
+TCP 7001 poke (DJI only) -> UDP handshake (40B payload) -> drain heartbeats / learn channel
   -> devinfo   0x00/0x81 -> DM368:2 (cmd_type4)
   -> register  0x00/0x88 -> DM368:1
   -> init      0x03/0xDA -> Gimbal
@@ -350,7 +352,7 @@ real 45-record Nano and 13-record Xtra blobs.
 
 ## 10. Per-model summary
 
-| | Osmo Nano | Xtra Edge Pro / Action 5 Pro |
+| | Osmo Nano | Xtra Edge Pro |
 |--|-----------|------------------------------|
 | Model byte | `0x19` | `0x15` |
 | Datalink | UDP **9004** (+ TCP-7001 poke) | UDP **10004** (no poke) |

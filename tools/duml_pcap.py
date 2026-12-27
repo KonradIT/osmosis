@@ -8,7 +8,7 @@ official app sends that we don't is the gap.
     python3 tools/duml_pcap.py capture.pcap --port 10004 --ops
     python3 tools/duml_pcap.py capture.pcap --port 9004 --timeline
 
-Datalink ports: 9004 Osmo 360 / Nano / Pocket 3, 10004 Xtra Edge Pro / Action 5 Pro, 9003 drone.
+Datalink ports are 9004 for DJI Osmo cameras, 10004 for Xtra cameras and 9003 for drones.
 
 Self-contained on purpose — the captures and the reference implementations live in `reference/`,
 which is gitignored, so this must not import from them.

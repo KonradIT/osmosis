@@ -20,16 +20,11 @@ import java.net.Socket
  */
 abstract class DumlSession(
     protected val log: (String) -> Unit,
-    protected val port: Int,
-    /** TCP-7001 poke to arm the datalink — the Osmo 360 / Nano / Pocket 3 need it, nothing else does. */
-    private val tcpPoke: Boolean,
-    isDrone: Boolean,
+    private val profile: DatalinkProfile,
 ) : MediaSession {
 
-    protected val tx = DumlTransport(log, port, bindLocalPort = isDrone, droneRouting = isDrone)
-
-    /** Kept because [sequenceSpaceMismatched] has never been checked on a drone. */
-    private val isDroneLink = isDrone
+    protected val port = profile.port
+    protected val tx = DumlTransport(log, port, bindLocalPort = profile.isDrone, droneRouting = profile.isDrone)
 
     @Volatile protected var keepAliveOn = false
 
@@ -54,6 +49,17 @@ abstract class DumlSession(
     /** Milliseconds since this session registered; [Long.MAX_VALUE] if it never did. */
     protected fun sessionAgeMs(): Long =
         if (registeredAtMs == 0L) Long.MAX_VALUE else System.currentTimeMillis() - registeredAtMs
+
+    /**
+     * Whether the last [openDatalink] found the peer counting sequences in its own space instead of
+     * echoing our proposal — the stale-session signature ([sequenceSpaceMismatched]). Reset per
+     * connect; surfaced through [staleSessionSuspected] so the UI can stop blaming the media.
+     */
+    @Volatile
+    var sequenceSpaceMismatch = false
+        private set
+
+    override val staleSessionSuspected: Boolean get() = sequenceSpaceMismatch
 
     @Volatile override var onStatus: ((CameraStatus) -> Unit)? = null
     @Volatile override var onFetchProgress: ((Int) -> Unit)? = null
@@ -89,6 +95,18 @@ abstract class DumlSession(
      * (retried until it answers), then drain its heartbeats to learn its channel and start our own
      * sequence there. What comes next — camera registration or the drone's `0x51` open — is the
      * subclass's business.
+     *
+     * **Stale-session retries.** A peer counting sequences in its own space is holding a session from
+     * a previous connection, and in every session where it appeared it answered not one command: the
+     * 2026-12-19 Action 5 Pro reconnect sat on such a session for ~21 s of unanswered queries before
+     * the recovery gate re-handshook, and only then listed — ~38 s for what a clean connect does in
+     * ~10. Check the channel both before and after the drain. A nine-byte handshake reply has
+     * no channel, so we may only learn it from the first status packet. The camera clears the
+     * stale state on a timeline of its own (one log shows it gone ~25 s after the mismatch), so the
+     * backoff grows; a mismatched attempt is cheap, recognised before the 2 s drain, ~0.4 s. Drones
+     * never mismatch ([sequenceSpaceMismatched] excludes them). If the peer is still stale after the
+     * last attempt, continue on it as before — the flag and the recovery gate in
+     * `CameraSession.fetchFileList` remain the backstop.
      */
     protected fun openDatalink(
         ip: String,
@@ -97,75 +115,103 @@ abstract class DumlSession(
         onFirstPackets: ((List<ByteArray>) -> Unit)? = null,
     ): Boolean {
         handshakeOk = false
+        sequenceSpaceMismatch = false
         tx.open(ip)
 
-        if (tcpPoke) {
+        profile.tcpPokePort?.let { tcpPort ->
             runCatching {
                 Socket().use { s ->
-                    s.connect(InetSocketAddress(tx.peerAddress, 7001), 1200)
-                    s.getOutputStream().write(OsmoCommands.setPairingPin("osmo"))
+                    s.connect(InetSocketAddress(tx.peerAddress, tcpPort), 1200)
+                    s.getOutputStream().write(OsmoCommands.setPairingPin(profile.pairingToken))
                     s.getOutputStream().flush()
                     Thread.sleep(400)
                 }
             }
         }
 
-        onStage?.invoke("udp_handshake_started")
-        val reply = tx.handshake(handshakeFrame(), immediate = fast)
-        if (reply == null) { log("datalink: handshake FAILED on udp/$port"); tx.close(); return false }
-        onHandshakeReply(reply)
-        handshakeOk = true
-        log("datalink: handshake OK on udp/$port")
-        onStage?.invoke("udp_handshake_ok")
-        onFetchProgress?.invoke(8)
+        var attempt = 0
+        while (true) {
+            onStage?.invoke("udp_handshake_started")
+            val reply = tx.handshake(handshakeFrame(), immediate = fast)
+            if (reply == null) { log("datalink: handshake FAILED on udp/$port"); tx.close(); return false }
+            onHandshakeReply(reply)
+            handshakeOk = true
+            log("datalink: handshake OK on udp/$port")
+            onStage?.invoke("udp_handshake_ok")
+            onFetchProgress?.invoke(8)
 
-        // Drain heartbeats, learn the peer's channel, set our seq start.
-        if (fast) {
-            for (batch in 0 until 5) {
-                val packets = tx.recvUntil(400, tx::isPeerStatus)
-                sendAck()
-                if (packets.lastOrNull()?.let(tx::isPeerStatus) == true) break
+            // Early peek: the handshake reply already taught us the peer's channel. A mismatch here
+            // is the stale signature ~2 s before the drain would show it — skip the drain and retry.
+            if (sequenceSpaceMismatched() && attempt < MAX_STALE_REHANDSHAKES) {
+                attempt = rehandshakeAfterStale(ip, attempt)
+                continue
             }
-        } else {
-            repeat(5) { batch ->
-                val got = recvAll(400)
+
+            // Drain heartbeats, learn the peer's channel, set our seq start.
+            for (batch in 0 until 5) {
+                val got = if (fast) tx.recvUntil(400, tx::isPeerStatus) else recvAll(400)
                 if (batch == 0) onFirstPackets?.invoke(got)
                 sendAck()
+                if (fast && got.lastOrNull()?.let(tx::isPeerStatus) == true) break
             }
+            tx.syncSeqToPeerChannel()
+            onFetchProgress?.invoke(16)
+            // baseSeq is logged alongside the channel because the peer echoes it: seeing them equal is
+            // expected, and seeing the channel differ from a base we now randomise is the first real
+            // evidence that the peer has a sequence space of its own.
+            log("datalink: session=0x%04x base=0x%04x channel=0x%04x"
+                .format(tx.sessionId, tx.baseSeq, tx.cameraChannel))
+            if (sequenceSpaceMismatched()) {
+                if (attempt < MAX_STALE_REHANDSHAKES) {
+                    // The peek missed it (e.g. the reply's seq field was zero); the drain caught it.
+                    attempt = rehandshakeAfterStale(ip, attempt)
+                    continue
+                }
+                sequenceSpaceMismatch = true
+                log("datalink: peer answered on its own sequence channel, not the base we proposed — " +
+                    "it may be holding a session from a previous connection (still stale after " +
+                    "$attempt re-handshakes — the recovery gate is the backstop)")
+            }
+            onStage?.invoke("udp_channel_ready")
+            registeredAtMs = System.currentTimeMillis()
+            return true
         }
-        tx.syncSeqToPeerChannel()
-        onStage?.invoke("udp_channel_ready")
-        onFetchProgress?.invoke(16)
-        // baseSeq is logged alongside the channel because the peer echoes it: seeing them equal is
-        // expected, and seeing the channel differ from a base we now randomise is the first real
-        // evidence that the peer has a sequence space of its own.
-        log("datalink: session=0x%04x base=0x%04x channel=0x%04x"
-            .format(tx.sessionId, tx.baseSeq, tx.cameraChannel))
-        if (sequenceSpaceMismatched()) {
-            log("datalink: peer answered on its own sequence channel, not the base we proposed — " +
-                "it may be holding a session from a previous connection")
-        }
-        registeredAtMs = System.currentTimeMillis()
-        return true
+    }
+
+    /** Log the stale attempt, drop the wedged socket for a fresh one, and wait out the backoff. */
+    private fun rehandshakeAfterStale(ip: String, attempt: Int): Int {
+        val delay = STALE_RETRY_DELAYS[attempt]
+        log(("datalink: stale session (channel=%04x != base=%04x) — re-handshaking on a fresh socket " +
+            "in %d ms (%d/%d)").format(tx.cameraChannel, tx.baseSeq, delay, attempt + 1, MAX_STALE_REHANDSHAKES))
+        tx.close()
+        tx.open(ip)
+        // A cancelled wait must not be swallowed silently: the retry proceeds immediately, as before,
+        // but the interrupt flag goes back up so the enclosing thread can still see it was cancelled.
+        try { Thread.sleep(delay) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        return attempt + 1
     }
 
     /**
      * Has the peer declined the sequence base we proposed?
      *
-     * Every packet carries the sender's sequence position at bytes 8-9, and [DumlTransport.open] seeds
+     * During setup the peer reports its channel at bytes 8-9, and [DumlTransport.open] seeds
      * `camChannel` with our own freshly-randomised base — so after draining, the two are equal exactly
      * when the peer echoed our proposal, and differ when it is counting from somewhere of its own.
      *
-     * **Reported, not acted on.** A peer counting from its own space has answered nothing in both
-     * sessions where it appeared, so this is real evidence and worth logging — but it is not the whole
-     * story: of three sessions across our logs that returned no media, only two had the mismatch, and
-     * the third recovered on a plain reconnect with base and channel equal throughout. Recovery
-     * therefore keys on the empty result itself (see `CameraSession.fetchFileList`), which covers every
-     * case observed rather than the two this signature explains.
+     * **The signature, and the two remedies.** A peer counting from its own space has answered nothing in
+     * every session where it appeared — the 2026-12-19 Action 5 Pro log is the clearest: handshake OK,
+     * status pushes flowing, and not one command answered (playback entry, both list queries), an empty
+     * manifest over 333 GB of reported content. But it is not the whole story: of three sessions across
+     * our logs that returned no media, only two had the mismatch, and the third recovered on a plain
+     * reconnect with base and channel equal throughout. [openDatalink] therefore re-handshakes on a
+     * fresh socket the moment it sees the signature (the camera clears the held session after a while —
+     * the backoff grows to cover it); if it is still stale after those attempts, recovery keys on the
+     * empty result **on a mismatched session** (see `CameraSession.fetchFileList`). A wedge without the
+     * signature is still only reported.
      *
      * Drones are excluded: they bind a fixed local port and the comparison has never been checked there.
      */
-    protected fun sequenceSpaceMismatched(): Boolean = !isDroneLink && tx.cameraChannel != tx.baseSeq
+    private fun sequenceSpaceMismatched(): Boolean = !profile.isDrone && tx.cameraChannel != tx.baseSeq
 
     /** Hook for a subclass to inspect the handshake reply (the drone logs it). */
     protected open fun onHandshakeReply(reply: ByteArray) = Unit
@@ -352,6 +398,17 @@ abstract class DumlSession(
     internal fun applyStatusFrameForTest(set: Int, id: Int, payload: ByteArray): CameraStatus {
         applyStatusFrame(set, id, payload)
         return status
+    }
+
+    private companion object {
+        /**
+         * Stale-session re-handshake cap and backoff (ms) between attempts — see [openDatalink]. The
+         * camera clears a held session on a timeline of its own (observed: gone between ~9 and ~41 s
+         * after it went stale), so the early attempts are nearly free — a mismatch is recognised at
+         * the handshake reply, ~0.4 s — and the later ones wait out the longer clear windows.
+         */
+        const val MAX_STALE_REHANDSHAKES = 5
+        val STALE_RETRY_DELAYS = longArrayOf(500, 1_000, 2_000, 4_000, 8_000)
     }
 
 }

@@ -25,8 +25,8 @@ The BLE `[6:8]` msg-id is encoded little-endian and echoed back verbatim by the 
 
 | body | UDP port | TCP-7001 poke first |
 |---|---|---|
-| Nano, Action 5 Pro / 6, Pocket 3 / 4 / 4 Pro | `9004` | yes |
-| Xtra Edge Pro | `10004` | no |
+| DJI Osmo cameras | `9004` | yes |
+| Xtra cameras | `10004` | no |
 | Mavic 3, Neo 2 | `9003` (bind local `9003`) | no |
 
 **DUML addressing byte** = `(id << 5) | type`:
@@ -56,9 +56,10 @@ Everything below is model-agnostic except: the UDP port, the handle geometry, th
 
 ### Identification and transport
 
-Model id = `u16-LE` in the BLE manufacturer data under DJI company id `0x08AA`
-([protocol map §1](docs/01-protocol-map.md#1-device-identification-ble-advertisement)). Resolve by
-id, not name — bodies get renamed.
+The classic model id is **byte 0** of the BLE manufacturer payload after the company id.
+Newer adverts can carry a separate product type. The model id selects hardware features and
+the brand selects the camera transport
+([protocol map §1](docs/01-protocol-map.md#1-device-identification-ble-advertisement)).
 
 | Camera | model id | BLE local name | Datalink | TCP-7001 poke | WiFi |
 |---|---|---|---|---|---|
@@ -72,6 +73,7 @@ id, not name — bodies get renamed.
 | Osmo Action 6 | `0x0018` | `OsmoAction6` | 9004 | yes | WPA2 |
 | Osmo Nano | `0x0019` | `OsmoNano` | 9004 | yes | WPA2 |
 | Osmo Pocket 3 | `0x0020` | `OsmoPocket3` | 9004 | yes | WPA2 |
+| Xtra Muse | `0x0020` | `XtraMuse` | **10004** | **no** | WPA2 |
 | Osmo Pocket 4 | `0x0021` | `OsmoPocket4` | 9004 | yes | WPA2 |
 | Osmo Pocket 4 Pro | `0x0022` | `OsmoPocket4P` | 9004 | yes | WPA2 |
 | Mavic 3 | `0x0070` | *(varies)* | **9003** | **no** | WPA2 |
@@ -82,7 +84,20 @@ id, not name — bodies get renamed.
 - **Mavic 3 / Neo 2** are aircraft: `udp/9003`, no poke, `0x51` session-open first ([§27](#27-session-open-0x51--required-before-anything-else-mavic-3), [§27a](#27a-neo-2--the-same-transport-a-different-unlock)).
 - **Xtra Edge Pro** is an Action 5 Pro rebrand with the same model id. Distinguish it by OUI `EC:9E:EA`. Datalink on `10004`, no poke. Answers nothing on camera-control cmdset `0x02` ([§10–17](#camera-control)).
 - **Two advert formats.** Pocket 4 carries the classic model byte. Pocket 4 Pro uses the newer form: flag bit at payload byte 5 marks a 16-bit product type at bytes 10–11 (`218` = Pocket 4 Pro). A client reading only the classic field sees `0x0000` for the Pro.
-- **Unrecognised body:** try `9004` + poke + WPA2, then the alternate (`10004` / no poke).
+- **Unrecognised camera** — ask before connecting, use WPA2 and try the brand's datalink first (DJI by default). Retry the other camera profile only if the handshake fails. Only the confirmed Mavic 3 id selects the drone flow in Osmosis.
+
+### Offload startup
+
+The product catalog enables shorter waits for two tested connection sequences. The Osmo Nano
+requests internal storage first to give the dock SD card time to mount. The Xtra Edge Pro tries
+`0x01/0x01` playback first and checks the playback bit before falling back to `0x02/0x0c`.
+Both keep the scheduled BLE reads if early replies are missing. A store can finish a receive
+window early only when CRC-valid chunks run from zero through the final chunk and the record
+count matches the manifest header. Each retry is checked against its own frames.
+
+Use the Android intent extra `--ez legacyconnect true` to compare standard timing and command
+order on the same build. Set it to `false` to restore the catalog defaults. Compare the `CONNECT`
+log entries for each attempt, from `started` to `gallery_ready`.
 
 ### Media layout
 
@@ -136,7 +151,8 @@ Dock and charging bytes (`0x0D/0x02 @27`, `@32`) are Nano-specific. Voltage, cur
 | Osmo Pocket 3 | Still records carry `f6` (photo) / `c7` (panorama) before the `19 06` tag instead of `ff`/`fe`. |
 | Osmo Pocket 4 | Folds its gimbal in playback; `0x04/0x05` telemetry rate is unchanged. |
 | Osmo Pocket 4 | May need two `0x02/0x0c` attempts before it confirms playback. |
-| Osmo Pocket 4 / 3 | Can hold a session from a previous connection: handshake succeeds, media query never answered. Re-handshake or power-cycle. |
+| Osmo Pocket 4 / 3 / Action 5 Pro | Can hold a session from a previous connection: handshake succeeds, the peer counts sequences in its own space (logged as a sequence-channel mismatch), and no command is ever answered. Re-handshake or power-cycle. The camera clears the held session on a timeline of its own (observed: gone between ~9 and ~41 s after it went stale, 2026-12-19 Action 5 Pro logs), and a fresh socket alone does not reset it. The app therefore, on seeing the mismatch at the handshake reply, re-handshakes on a fresh socket up to 5 times with a growing backoff (0.5–8 s); if the peer is still stale afterwards it continues on it, and the empty-list recovery gate in `fetchFileList` stays as the backstop. |
+| Osmo Action 5 Pro | A list query can lose a UDP datagram in transit and answer with a slice missing its first chunk: the newest records are gone and the manifest's count header is garbage, so the page passes as complete ([§1](#1-get-media-list) note on the seq field). Detect via the chunk seq, re-ask the store once, and treat a corrupted page as "not a page" when paging. A second connection always listed everything. |
 | Action family | HTTP `404` / `500` during a long transfer are transient; retry with backoff. |
 
 ---
@@ -171,6 +187,16 @@ concatenate chunks in arrival order.
 | `+2` | `u16-LE`: low 12 bits = payload length, bit `0x1000` = final data chunk |
 | `+4` | request counter echoed from query `@4` |
 | `+6` | `u16-LE` seq, restarts per page |
+
+> [!NOTE]
+> **A lost UDP datagram is invisible to the manifest itself.** The u32 record count lives in the first
+> chunk, so losing it leaves a slice that opens mid-record — its "count" reads as garbage and any
+> header-plausibility check passes it as complete while the newest records are gone (observed on the
+> 2026-12-19 Action 5 Pro: `hdr=-1982433955`, 22 of 25 records, a second connection listed all 25).
+> The seq at `+6` is the only in-band integrity signal: it counts 0,1,2,… per answer, so a slice whose
+> first data chunk is not seq 0 (or whose seq skips) lost chunks on the wire and must be re-asked —
+> `CameraSession.seqDamage`, retried once by `retryUnusableStores`, which strips the damaged answer's
+> chunks so only the retry's bytes reach the decoder.
 
 > [!WARNING]
 > Select chunks by DUML command (`0x00/0x27`), not by the `4A 01` payload prefix. `4A 01` also
@@ -372,8 +398,8 @@ the list ordinal.
 | Pocket 3 | microSD (only store) | `0x00040000` / `0x10` | `0` |
 | Action 4 | microSD (only store) | `0x00040000` / `0x10` | `0` |
 
-Two stores in one blob = two lists back to back, SD first, each opening with its own
-`[u32-LE count][u32-LE size][u32-LE ts]…` header. The leading count covers only the first list.
+Split the two stores by echoed request counter (1 for SD, 2 for internal) regardless of query order.
+Each list opens with its own `[u32-LE count][u32-LE size][u32-LE ts]…` header.
 
 Custom Folder/File naming (`DCIM/DJI_001_OA5/DJI_…_D_DOA5.MP4`, `…_D_OP3.MP4`, `…_D_A01.MP4`)
 decodes identically — paths are read by length.
@@ -681,7 +707,8 @@ empty-payload transport ACK before the real reply — skip it.
 
 ### 4. Handshake *(not DUML — routing payload)*
 - UDP packet type `0x00`, payload `b88764006400c005140000640000019001c005140000640014006400c00514000064000101040102`
-- Response: type `0x00` echo. Drain heartbeats, read `camera_channel` from heartbeat routing `[8:10]`; app UDP seq starts at `camera_channel + 8`.
+- The first two payload bytes are a fresh, 8-aligned sequence base. The type `0x00` acceptance can be only nine bytes long. Read `camera_channel` from the first status packet at `[8:10]` and start the app UDP sequence at `camera_channel + 8`.
+- Check for a stale channel during setup. Sequence values in later media packets can change during a healthy transfer.
 
 ### 5. Device info
 - Cmd Set / ID: `0x00` / `0x81`  ·  App → DM368(`0x08`, id 2)  ·  `cmd_type 4`
