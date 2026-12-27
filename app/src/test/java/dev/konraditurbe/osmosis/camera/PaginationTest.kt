@@ -22,7 +22,7 @@ import org.junit.Test
  */
 class PaginationTest {
 
-    private val dl = CameraSession({}, 9004, true)
+    private val dl = CameraSession(log = {})
 
     /** The count in every list request; not readable from here, so the literal is repeated. */
     private val pageSize = 45

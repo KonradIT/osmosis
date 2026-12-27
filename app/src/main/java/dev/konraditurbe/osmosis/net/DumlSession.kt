@@ -20,16 +20,11 @@ import java.net.Socket
  */
 abstract class DumlSession(
     protected val log: (String) -> Unit,
-    protected val port: Int,
-    /** TCP-7001 poke to arm the datalink — the Osmo 360 / Nano / Pocket 3 need it, nothing else does. */
-    private val tcpPoke: Boolean,
-    isDrone: Boolean,
+    private val profile: DatalinkProfile,
 ) : MediaSession {
 
-    protected val tx = DumlTransport(log, port, bindLocalPort = isDrone, droneRouting = isDrone)
-
-    /** Kept because [sequenceSpaceMismatched] has never been checked on a drone. */
-    private val isDroneLink = isDrone
+    protected val port = profile.port
+    protected val tx = DumlTransport(log, port, bindLocalPort = profile.isDrone, droneRouting = profile.isDrone)
 
     @Volatile protected var keepAliveOn = false
 
@@ -119,11 +114,11 @@ abstract class DumlSession(
         sequenceSpaceMismatch = false
         tx.open(ip)
 
-        if (tcpPoke) {
+        profile.tcpPokePort?.let { tcpPort ->
             runCatching {
                 Socket().use { s ->
-                    s.connect(InetSocketAddress(tx.peerAddress, 7001), 1200)
-                    s.getOutputStream().write(OsmoCommands.setPairingPin("osmo"))
+                    s.connect(InetSocketAddress(tx.peerAddress, tcpPort), 1200)
+                    s.getOutputStream().write(OsmoCommands.setPairingPin(profile.pairingToken))
                     s.getOutputStream().flush()
                     Thread.sleep(400)
                 }
@@ -208,7 +203,7 @@ abstract class DumlSession(
      *
      * Drones are excluded: they bind a fixed local port and the comparison has never been checked there.
      */
-    protected fun sequenceSpaceMismatched(): Boolean = !isDroneLink && tx.cameraChannel != tx.baseSeq
+    protected fun sequenceSpaceMismatched(): Boolean = !profile.isDrone && tx.cameraChannel != tx.baseSeq
 
     /** Hook for a subclass to inspect the handshake reply (the drone logs it). */
     protected open fun onHandshakeReply(reply: ByteArray) = Unit

@@ -15,7 +15,7 @@ class FileOpPayloadTest {
 
     private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
-    private val session = CameraSession({}, 9004, true)
+    private val session = CameraSession(log = {})
 
     // ---- delete (0x00/0x28) ------------------------------------------------------------------------
 

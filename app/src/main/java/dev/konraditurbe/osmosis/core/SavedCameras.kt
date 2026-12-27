@@ -4,8 +4,8 @@ import android.content.SharedPreferences
 
 /**
  * Cameras the user has onboarded (paired + connected at least once). Persisted in the "osmosis"
- * prefs as a string set of "mac|name|modelId" (modelId = BLE model byte, or -1 if unknown, e.g. the
- * Pocket 3 which sends no manufacturer data). The WiFi password stays under its own "pass_<mac>" key.
+ * prefs as a string set of "mac|name|modelId" (modelId = BLE model byte, or -1 for a name-only hit).
+ * The WiFi password stays under its own "pass_<mac>" key.
  */
 class SavedCameras(private val prefs: SharedPreferences) {
     data class Entry(val mac: String, val name: String, val modelId: Int)

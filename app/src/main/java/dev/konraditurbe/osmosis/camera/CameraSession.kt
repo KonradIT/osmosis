@@ -3,6 +3,7 @@ package dev.konraditurbe.osmosis.camera
 import dev.konraditurbe.osmosis.core.CameraFile
 import dev.konraditurbe.osmosis.core.StorageRules
 import dev.konraditurbe.osmosis.duml.DjiCrc
+import dev.konraditurbe.osmosis.net.DatalinkProfile
 import dev.konraditurbe.osmosis.net.DumlSession
 import dev.konraditurbe.osmosis.net.DumlTransport
 
@@ -14,9 +15,7 @@ import dev.konraditurbe.osmosis.net.DumlTransport
  * only the handshake in [DumlSession] and diverges completely after it — see
  * [DroneSession][dev.konraditurbe.osmosis.drone.DroneSession].
  *
- * The datalink UDP [port] differs by camera family:
- *  - Osmo 360 / Nano / Pocket 3 = 9004, and need a TCP-7001 poke to arm it (`tcpPoke` = true).
- *  - Xtra Edge Pro (= DJI Action 5 Pro) = 10004, no poke (discovered via pcap; undocumented).
+ * DJI and Xtra use the same camera protocol once [DumlSession] opens the selected datalink.
  *
  * After [fetchFileList] the socket stays OPEN: the Action 5 tears down its WiFi AP the instant the
  * datalink goes idle, so call [startKeepAlive] to hold it up during browse/download, then [close].
@@ -24,9 +23,12 @@ import dev.konraditurbe.osmosis.net.DumlTransport
  */
 class CameraSession(
     log: (String) -> Unit,
-    port: Int = 9004,
-    tcpPoke: Boolean = true,
-) : DumlSession(log, port, tcpPoke, isDrone = false) {
+    profile: DatalinkProfile = DatalinkProfile.DJI_CAMERA,
+) : DumlSession(log, profile) {
+
+    init {
+        require(!profile.isDrone) { "QuickTransfer requires DroneSession" }
+    }
 
     /**
      * Remaining hex-dump budget for this session, in bytes of manifest.

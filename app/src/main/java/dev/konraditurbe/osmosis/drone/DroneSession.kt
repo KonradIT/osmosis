@@ -3,6 +3,7 @@ package dev.konraditurbe.osmosis.drone
 import dev.konraditurbe.osmosis.core.CameraFile
 import dev.konraditurbe.osmosis.duml.DjiCrc
 import dev.konraditurbe.osmosis.duml.DjiMessage
+import dev.konraditurbe.osmosis.net.DatalinkProfile
 import dev.konraditurbe.osmosis.net.DumlSession
 
 /**
@@ -24,7 +25,6 @@ import dev.konraditurbe.osmosis.net.DumlSession
  */
 class DroneSession(
     log: (String) -> Unit,
-    port: Int = 9003,
     /**
      * The serial + tag already read off the aircraft's BLE identity beacon, if one arrived while
      * pairing. Verified on a Mavic 3: the same `0x51/0x13` beacon lands as a GATT notification ~30 s
@@ -32,7 +32,7 @@ class DroneSession(
      * parsing on the datalink and no dependence on the challenge. See [DroneSerial.inTunnelFrame].
      */
     knownSerial: Pair<ByteArray, Int>? = null,
-) : DumlSession(log, port, tcpPoke = false, isDrone = true) {
+) : DumlSession(log, DatalinkProfile.DJI_DRONE) {
 
     /** The serial read off the aircraft's BLE identity beacon, if one arrived while pairing. */
     private val bleSerial = knownSerial

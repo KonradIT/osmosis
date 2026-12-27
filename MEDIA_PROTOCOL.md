@@ -25,8 +25,8 @@ The BLE `[6:8]` msg-id is encoded little-endian and echoed back verbatim by the 
 
 | body | UDP port | TCP-7001 poke first |
 |---|---|---|
-| Nano, Action 5 Pro / 6, Pocket 3 / 4 / 4 Pro | `9004` | yes |
-| Xtra Edge Pro | `10004` | no |
+| DJI Osmo cameras | `9004` | yes |
+| Xtra cameras | `10004` | no |
 | Mavic 3, Neo 2 | `9003` (bind local `9003`) | no |
 
 **DUML addressing byte** = `(id << 5) | type`:
@@ -56,9 +56,10 @@ Everything below is model-agnostic except: the UDP port, the handle geometry, th
 
 ### Identification and transport
 
-Model id = `u16-LE` in the BLE manufacturer data under DJI company id `0x08AA`
-([protocol map §1](docs/01-protocol-map.md#1-device-identification-ble-advertisement)). Resolve by
-id, not name — bodies get renamed.
+The classic model id is **byte 0** of the BLE manufacturer payload after the company id.
+Newer adverts can carry a separate product type. The model id selects hardware features and
+the brand selects the camera transport
+([protocol map §1](docs/01-protocol-map.md#1-device-identification-ble-advertisement)).
 
 | Camera | model id | BLE local name | Datalink | TCP-7001 poke | WiFi |
 |---|---|---|---|---|---|
@@ -72,6 +73,7 @@ id, not name — bodies get renamed.
 | Osmo Action 6 | `0x0018` | `OsmoAction6` | 9004 | yes | WPA2 |
 | Osmo Nano | `0x0019` | `OsmoNano` | 9004 | yes | WPA2 |
 | Osmo Pocket 3 | `0x0020` | `OsmoPocket3` | 9004 | yes | WPA2 |
+| Xtra Muse | `0x0020` | `XtraMuse` | **10004** | **no** | WPA2 |
 | Osmo Pocket 4 | `0x0021` | `OsmoPocket4` | 9004 | yes | WPA2 |
 | Osmo Pocket 4 Pro | `0x0022` | `OsmoPocket4P` | 9004 | yes | WPA2 |
 | Mavic 3 | `0x0070` | *(varies)* | **9003** | **no** | WPA2 |
@@ -82,7 +84,7 @@ id, not name — bodies get renamed.
 - **Mavic 3 / Neo 2** are aircraft: `udp/9003`, no poke, `0x51` session-open first ([§27](#27-session-open-0x51--required-before-anything-else-mavic-3), [§27a](#27a-neo-2--the-same-transport-a-different-unlock)).
 - **Xtra Edge Pro** is an Action 5 Pro rebrand with the same model id. Distinguish it by OUI `EC:9E:EA`. Datalink on `10004`, no poke. Answers nothing on camera-control cmdset `0x02` ([§10–17](#camera-control)).
 - **Two advert formats.** Pocket 4 carries the classic model byte. Pocket 4 Pro uses the newer form: flag bit at payload byte 5 marks a 16-bit product type at bytes 10–11 (`218` = Pocket 4 Pro). A client reading only the classic field sees `0x0000` for the Pro.
-- **Unrecognised body:** try `9004` + poke + WPA2, then the alternate (`10004` / no poke).
+- **Unrecognised camera** — ask before connecting, use WPA2 and try the brand's datalink first (DJI by default). Retry the other camera profile only if the handshake fails. Only the confirmed Mavic 3 id selects the drone flow in Osmosis.
 
 ### Media layout
 

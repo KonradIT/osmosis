@@ -28,7 +28,7 @@ class Op3MixedCardTest {
      * purpose: the decoder anchors on the record marker rather than counting from byte 0, so a
      * real-world dump beginning in the middle of a filename is a free test of that.
      */
-    private fun decode() = CameraSession(log = {}, port = 9004, tcpPoke = true)
+    private fun decode() = CameraSession(log = {})
         .decodeManifestForTest(
             javaClass.classLoader!!.getResourceAsStream("manifests/op3_29.bin")!!.readBytes()
         )

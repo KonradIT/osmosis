@@ -16,7 +16,7 @@ class ManifestRobustnessTest {
     private fun raw(fixture: String): ByteArray =
         javaClass.classLoader!!.getResourceAsStream("manifests/$fixture")!!.readBytes()
 
-    private fun session(port: Int) = CameraSession(log = {}, port = port, tcpPoke = port == 9004)
+    private fun session() = CameraSession(log = {})
 
     /**
      * The manifest is reassembled from DUML `0x00/0x27` frames only.
@@ -30,7 +30,7 @@ class ManifestRobustnessTest {
     @Test
     fun `a 4A 01 frame on another command is not treated as manifest`() {
         val clean = raw("nano_45.bin")
-        val expected = session(9004).decodeManifestBlobForTest(clean)
+        val expected = session().decodeManifestBlobForTest(clean)
         assertEquals(45, expected.size)
 
         // 0x02/0x23 carrying the same prefix — shaped like a subscription push, not a media chunk.
@@ -42,7 +42,7 @@ class ManifestRobustnessTest {
             0x01, 0x02, 0x03, 0x04, 0x00, 0x02, 0x23,
         ) + payload + byteArrayOf(0, 0)
 
-        val polluted = session(9004).decodeManifestBlobForTest(clean + decoy)
+        val polluted = session().decodeManifestBlobForTest(clean + decoy)
         assertEquals("a non-0x00/0x27 frame must not reach the manifest", expected.size, polluted.size)
         assertEquals(expected.map { it.path }, polluted.map { it.path })
     }
@@ -57,7 +57,7 @@ class ManifestRobustnessTest {
      */
     @Test
     fun `xtra path-length byte is never read as a star`() {
-        val files = session(10004).decodeManifestBlobForTest(raw("xtra_13.bin"))
+        val files = session().decodeManifestBlobForTest(raw("xtra_13.bin"))
         assertEquals(13, files.size)
         assertTrue("44/48 at marker+9 is a length, not a flag", files.none { it.starred })
     }
@@ -65,7 +65,7 @@ class ManifestRobustnessTest {
     /** The Nano decode still works end to end; nano_45.bin predates favouriting, so none are starred. */
     @Test
     fun `nano decode is unaffected`() {
-        val files = session(9004).decodeManifestBlobForTest(raw("nano_45.bin"))
+        val files = session().decodeManifestBlobForTest(raw("nano_45.bin"))
         assertEquals(45, files.size)
         assertTrue(files.none { it.starred })
     }
@@ -85,8 +85,8 @@ class ManifestRobustnessTest {
      */
     @Test
     fun `store split agrees with the handle bit it replaces`() {
-        for ((fixture, port) in listOf("nano_45.bin" to 9004, "xtra_13.bin" to 10004)) {
-            val files = session(port).collectStoresForTest(raw(fixture))
+        for (fixture in listOf("nano_45.bin", "xtra_13.bin")) {
+            val files = session().collectStoresForTest(raw(fixture))
             assertTrue("$fixture decoded nothing", files.isNotEmpty())
             for (f in files) {
                 assertTrue("$fixture/${f.name}: store should be known, not guessed", f.storageKnown)
@@ -120,7 +120,7 @@ class ManifestRobustnessTest {
             if (len - 13 > 10 && odd[p] == 0x4A.toByte() && odd[p + 1] == 0x01.toByte()) odd[p + 4] = 7
             i += len
         }
-        val files = session(9004).collectStoresForTest(odd)
+        val files = session().collectStoresForTest(odd)
         assertEquals("must still decode, not blank the grid", 45, files.size)
         assertTrue("nothing to attribute, so nothing claimed", files.none { it.storageKnown })
     }
@@ -134,7 +134,7 @@ class ManifestRobustnessTest {
      */
     @Test
     fun `more pages only when the page came back full`() {
-        val s = session(9004)
+        val s = session()
         val cursor = 0x40101780L
 
         // The two real cases, using each fixture's actual record count.
@@ -158,7 +158,7 @@ class ManifestRobustnessTest {
      */
     @Test
     fun `the end marker is on final pages and not on full ones`() {
-        val s = session(9004)
+        val s = session()
         for (final in listOf("xtra_13.bin", "oa4_6.bin", "oa6_sd_3.bin", "oa6_internal_2.bin", "op3_15.bin"))
             assertTrue("$final is a final page", s.endMarkerForTest(raw(final)))
         for (full in listOf("nano_45.bin", "oa4_45.bin", "op4_45.bin"))
@@ -172,7 +172,7 @@ class ManifestRobustnessTest {
      */
     @Test
     fun `a stream is complete when every counter has closed`() {
-        val s = session(9004)
+        val s = session()
         val nano = raw("nano_45.bin")
         assertTrue("start-only SD + ended internal = closed", s.streamsEnded(nano, 1, 2))
 
