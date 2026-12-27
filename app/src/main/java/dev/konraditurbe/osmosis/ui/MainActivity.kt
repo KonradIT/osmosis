@@ -49,6 +49,7 @@ import dev.konraditurbe.osmosis.duml.OsmoCommands
 import dev.konraditurbe.osmosis.stream.RtmpStreamer
 import dev.konraditurbe.osmosis.net.ApJoiner
 import dev.konraditurbe.osmosis.net.BindFailure
+import dev.konraditurbe.osmosis.net.DatalinkProfile
 import dev.konraditurbe.osmosis.net.HttpClient
 import dev.konraditurbe.osmosis.camera.CameraSession
 import dev.konraditurbe.osmosis.core.MediaSession
@@ -1032,17 +1033,18 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             return
         }
         val cam = discovered[device.address]
-        val brand = Brand.of(device.address, cam?.name ?: safeName(device), djiCid = cam?.modelId != null)
-        val model = cam?.model ?: CameraModel.resolve(null, safeName(device), brand)
+        val name = cam?.name ?: safeName(device)
+        val brand = cam?.brand ?: Brand.of(device.address, name)
+        val model = cam?.model ?: CameraModel.resolve(null, name, brand)
         if (!model.recognized && !unrecognizedConfirmed) {
-            warnUnrecognized(device, cam?.name ?: safeName(device), cam?.modelId)
+            warnUnrecognized(device, name, cam?.modelId)
             return
         }
         currentBrand = brand
         currentModel = model
         currentModelId = cam?.modelId
         currentAddress = device.address
-        offloadSsid = cam?.name ?: safeName(device) ?: "camera"
+        offloadSsid = name ?: "camera"
         // Pairing token is per-device: a drone only releases its WiFi creds to "DJI FLY", cameras to
         // "osmo". An explicit `--es pin` (pinOverride) still wins, for testing.
         pairPin = pinOverride ?: currentModel.pairingToken
@@ -1416,86 +1418,73 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
         joiner.join(ssid, pass, useWpa3)
     }
 
+    private data class MediaListing(val session: MediaSession, val files: List<CameraFile>)
+
     /** Open the datalink and fetch the media list. Split out of the join callback so the `nojoin`
      *  debug path can run it against whatever network is already current. */
     private fun startDatalink() {
-                val gen = datalinkGen.incrementAndGet()
-                Thread {
-                    // Datalink port + poke come from the model AND brand: 10004/no-poke was only ever
-                    // confirmed on the Xtra rebrand (own OUI EC:9E:EA), so a genuine DJI unit gets the
-                    // DJI-standard 9004+poke. Either guess can be wrong on an untested model, so if the
-                    // handshake never lands we retry the alternate config and log which port answered.
-                    fun open(m: CameraModel): Pair<MediaSession, List<CameraFile>> {
-                        logLine("=== media list [${m.name}] via udp/${m.datalinkPort} (poke=${m.tcpPoke}) ===")
-                        // A drone speaks a different protocol end to end — the 0x51 session-open gate,
-                        // flat DCF records instead of CompositePack, /v1 instead of /v2 (DroneSession).
-                        // This is the only place in the app that decides which of the two it is.
-                        val c: MediaSession =
-                            if (m.isDrone) DroneSession(::logLine, m.datalinkPort, bleDroneSerial)
-                            else CameraSession(::logLine, m.datalinkPort, m.tcpPoke)
-                        c.onStatus = { s -> main.post { onCameraStatus(s) } }
-                        c.onFetchProgress = { fp -> setConnectProgress(60 + fp * 38 / 100) } // 60→98
-                        // Publish before the fetch, not after: fetchFileList owns the next 10-20 s and
-                        // teardown has to be able to close this socket during it.
-                        pendingSession = c
-                        val f = runCatching { c.fetchFileList("192.168.2.1") }
-                            .getOrElse { t ->
-                                // Message alone is not enough: a 2026-12-19 log carried only
-                                // "length=16052; index=16052" — a runtime-level message that is not
-                                // even in this codebase — and there was no way to tell WHICH of the
-                                // decoder's bounds checks fired. Class + frames, while it is fresh.
-                                logLine("datalink error: ${t::class.java.name}: ${t.message}")
-                                t.stackTrace.take(15).forEach { logLine("    at $it") }
-                                lastDatalinkError = "${t::class.java.simpleName}: ${t.message}"
-                                emptyList()
-                            }
-                        return c to f
+        val gen = datalinkGen.incrementAndGet()
+        val model = currentModel
+        val serial = bleDroneSerial
+        Thread {
+            fun open(profile: DatalinkProfile): MediaListing? {
+                if (gen != datalinkGen.get()) return null
+                logLine("=== media list [${model.name}] via udp/${profile.port} (poke=${profile.tcpPoke}) ===")
+                val session = if (profile.isDrone) {
+                    DroneSession(::logLine, knownSerial = serial)
+                } else {
+                    CameraSession(::logLine, profile)
+                }
+                session.onStatus = { s -> main.post { onCameraStatus(s) } }
+                session.onFetchProgress = { fp -> setConnectProgress(60 + fp * 38 / 100) } // 60→98
+                // Teardown must be able to close the socket during the blocking fetch.
+                pendingSession = session
+                val files = runCatching { session.fetchFileList("192.168.2.1") }
+                    .getOrElse { t ->
+                        // Message alone is not enough: a 2026-12-19 log carried only
+                        // "length=16052; index=16052" — a runtime-level message that is not
+                        // even in this codebase — and there was no way to tell WHICH of the
+                        // decoder's bounds checks fired. Class + frames, while it is fresh.
+                        logLine("datalink error: ${t::class.java.name}: ${t.message}")
+                        t.stackTrace.take(15).forEach { logLine("    at $it") }
+                        lastDatalinkError = "${t::class.java.simpleName}: ${t.message}"
+                        emptyList()
                     }
+                if (gen != datalinkGen.get()) {
+                    logLine("datalink: this connect was superseded by a newer one — dropping its session")
+                    runCatching { session.close() }
+                    return null
+                }
+                return MediaListing(session, files)
+            }
 
-                    /** Abandon this worker's session if a newer connect has replaced it. */
-                    fun superseded(dl: dev.konraditurbe.osmosis.core.MediaSession): Boolean {
-                        if (gen == datalinkGen.get()) return false
-                        logLine("datalink: this connect was superseded by a newer one — dropping its session")
-                        runCatching { dl.close() }
-                        return true
-                    }
+            if (gen != datalinkGen.get()) return@Thread
+            datalink?.close()
+            lastDatalinkError = null
+            val primary = model.datalink
+            val first = open(primary) ?: return@Thread
+            // An empty card is a successful connection. Only a missing handshake warrants a retry.
+            val alt = primary.alternate
+            val (dl, files) = if (!first.session.handshakeOk && alt != null) {
+                logLine("datalink: nothing answered on udp/${primary.port} — trying udp/${alt.port}")
+                runCatching { first.session.close() }
+                open(alt) ?: return@Thread
+            } else first
 
-                    datalink?.close()
-                    lastDatalinkError = null
-                    var (dl, files) = open(currentModel)
-                    if (superseded(dl)) return@Thread
-                    if (!dl.handshakeOk) {
-                        val alt = currentModel.alternate()
-                        logLine("datalink: nothing answered on udp/${currentModel.datalinkPort} — trying udp/${alt.datalinkPort}")
-                        runCatching { dl.close() }
-                        val retry = open(alt)
-                        dl = retry.first; files = retry.second
-                        if (dl.handshakeOk) logLine(
-                            "datalink: *** ${currentModel.name} actually speaks udp/${alt.datalinkPort} " +
-                                "(poke=${alt.tcpPoke}) — please report so the model table can be fixed ***"
-                        )
-                    }
-                    if (superseded(dl)) return@Thread
-                    pendingSession = null
-                    datalink = dl
-                    dev.konraditurbe.osmosis.net.Highlights.provider = { h -> dl.getHighlights(h) }
-                    // Whenever the camera answered: it holds the AP up, polls status for the pill, and
-                    // holds playback (#12). Gating on files.isNotEmpty() left an empty camera (e.g. an
-                    // Action 6 with no media) with a dead pill — status is only parsed in this loop.
-                    // Not when nothing answered: the socket is already closed, and the loop's playback
-                    // entry would log a camera "not answering" commands it never received (#32).
-                    val reached = dl.handshakeOk
-                    if (reached) dl.startKeepAlive()
-                    // Storage (/v2 mount) is resolved per file from its handle's store bit (internal
-                    // 0x40000000 → storage 1, else 0), confirmed by one HEAD per store. See resolveStorage.
-                    storageForBit.clear()
-                    val fixed = applyStorageAndSort(files)
-                    logLine("MANIFEST: ${fixed.size} files — " +
-                        fixed.groupBy { it.storage }.entries.sortedBy { it.key }
-                            .joinToString(", ") { (s, list) -> "storage=$s (${list.size} files)" } +
-                        (if (dl.moreAvailable) " · more on scroll" else ""))
-                    main.post { showGrid(fixed, reached = reached) }
-                }.start()
+            pendingSession = null
+            datalink = dl
+            dev.konraditurbe.osmosis.net.Highlights.provider = { h -> dl.getHighlights(h) }
+            // Even with no files, keep the AP up and poll status while the grid is open.
+            val reached = dl.handshakeOk
+            if (reached) dl.startKeepAlive()
+            storageForBit.clear()
+            val fixed = applyStorageAndSort(files)
+            logLine("MANIFEST: ${fixed.size} files — " +
+                fixed.groupBy { it.storage }.entries.sortedBy { it.key }
+                    .joinToString(", ") { (s, list) -> "storage=$s (${list.size} files)" } +
+                (if (dl.moreAvailable) " · more on scroll" else ""))
+            main.post { if (gen == datalinkGen.get()) showGrid(fixed, reached = reached) }
+        }.start()
     }
 
     /**
@@ -1577,7 +1566,7 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
             CameraShortcuts.refresh(this)   // just connected → float this camera to the top of the shortcuts
         }
         switchToGrid()
-        statusPill.render(pillName(), getString(R.string.connected_wifi), currentStatus, showPower = isNano())
+        statusPill.render(pillName(), getString(R.string.connected_wifi), currentStatus, showPower = currentModel.powerTelemetry)
         applyOrientationChrome()   // hide the pill if we're (re)entering the grid in landscape
         if (!preserveFilters) resetGalleryChips()      // a fresh camera list starts unfiltered
         if (files.isEmpty()) {
@@ -1884,11 +1873,8 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
     private fun onCameraStatus(s: CameraStatus) {
         currentStatus = s
         if (gridGroup.visibility == View.VISIBLE)
-            statusPill.render(pillName(), getString(R.string.connected_wifi), s, showPower = isNano())
+            statusPill.render(pillName(), getString(R.string.connected_wifi), s, showPower = currentModel.powerTelemetry)
     }
-
-    /** The `0x0d/0x02` power/dock frame was only mapped on the Nano, so its pill line is Nano-only. */
-    private fun isNano() = currentModelId == CameraModel.ID_OSMO_NANO
 
     /**
      * Connection progress shown in the selector (between the hint and the camera list), from tapping
@@ -2199,18 +2185,14 @@ class MainActivity : AppCompatActivity(), OsmoScanner.Listener, GattClient.Liste
 
     // ---- OsmoScanner.Listener ----------------------------------------------
 
-    override fun onHit(device: BluetoothDevice, rssi: Int, name: String?, modelGuess: String?, modelId: Int?) {
+    override fun onHit(device: BluetoothDevice, rssi: Int, name: String?, brand: Brand, modelId: Int?) {
         val addr = device.address
-        // Brand matters, not just the model id: the Xtra rebrand shares model 0x0015 with the DJI
-        // Osmo Action 5 Pro but uses a different datalink port. Its OUI gives it away.
-        // modelId is non-null only when the DJI company id was in the advertisement (OsmoScanner sets
-        // it inside that match), so it doubles as the robust "this is a DJI device" signal for Brand.
-        val brand = Brand.of(addr, name, djiCid = modelId != null)
         val model = CameraModel.resolve(modelId, name, brand)
-        if (discovered.put(addr, Cam(device, name, brand, rssi, modelId, model)) == null) {
+        val previous = discovered.put(addr, Cam(device, name, brand, rssi, modelId, model))
+        main.post { rebuildCameraList() }
+        if (previous == null) {
             logLine("found ${model.name} [$brand] (${name ?: addr}) rssi=$rssi" +
                 if (!model.verified) "  🧪" else "")
-            main.post { rebuildCameraList() }
             // App Shortcut target just appeared — connect immediately, no tap, as onCamRowClick would.
             if (!connecting && addr.equals(autoPickMac, ignoreCase = true)) {
                 autoPickMac = null

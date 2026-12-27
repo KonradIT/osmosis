@@ -21,7 +21,7 @@ import org.junit.Test
  */
 class NanoLoopVideoTest {
 
-    private fun decode(f: String) = CameraSession(log = {}, port = 9004, tcpPoke = true)
+    private fun decode(f: String) = CameraSession(log = {})
         .decodeManifestForTest(javaClass.classLoader!!.getResourceAsStream("manifests/$f")!!.readBytes())
 
     private val cardSizes = linkedMapOf(

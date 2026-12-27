@@ -22,8 +22,8 @@ class HandleValidationTest {
     private fun raw(fixture: String) =
         javaClass.classLoader!!.getResourceAsStream("manifests/$fixture")!!.readBytes()
 
-    private fun files(fixture: String, port: Int = 9004) =
-        CameraSession(log = {}, port = port, tcpPoke = port == 9004).decodeManifestBlobForTest(raw(fixture))
+    private fun files(fixture: String) =
+        CameraSession(log = {}).decodeManifestBlobForTest(raw(fixture))
 
     /**
      * The regression guard for the bodies that already worked. Promotion must never take a handle
@@ -31,13 +31,13 @@ class HandleValidationTest {
      */
     @Test
     fun `bodies that already had handles keep them`() {
-        for ((fixture, port) in listOf(
-            "nano_45.bin" to 9004, "nano_delete.bin" to 9004,
-            "xtra_13.bin" to 10004, "xtra_delete.bin" to 10004,
-            "oa6_sd_3.bin" to 10004, "oa6_internal_2.bin" to 10004,
-            "op4_45.bin" to 9004,
+        for (fixture in listOf(
+            "nano_45.bin", "nano_delete.bin",
+            "xtra_13.bin", "xtra_delete.bin",
+            "oa6_sd_3.bin", "oa6_internal_2.bin",
+            "op4_45.bin",
         )) {
-            val f = files(fixture, port)
+            val f = files(fixture)
             assertTrue("$fixture decoded nothing", f.isNotEmpty())
             val deletable = f.count { it.deletable }
             assertTrue("$fixture: no deletable records left", deletable > 0)

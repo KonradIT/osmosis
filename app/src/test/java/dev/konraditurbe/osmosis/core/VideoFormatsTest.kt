@@ -78,7 +78,7 @@ class VideoFormatsTest {
      */
     @Test
     fun `every camera format code has a name`() {
-        val dl = CameraSession({}, 9004, true)
+        val dl = CameraSession(log = {})
         for (code in 0..0xFF) {
             val px = dl.resolutionForIndex(code) ?: continue
             assertTrue(
@@ -96,7 +96,7 @@ class VideoFormatsTest {
      */
     @Test
     fun `no camera format falls back to its pixel size`() {
-        val dl = CameraSession({}, 9004, true)
+        val dl = CameraSession(log = {})
         for (code in 0..0xFF) {
             val px = dl.resolutionForIndex(code) ?: continue
             assertFalse(

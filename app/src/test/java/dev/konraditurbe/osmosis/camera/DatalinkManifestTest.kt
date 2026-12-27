@@ -1,5 +1,6 @@
 package dev.konraditurbe.osmosis.camera
 
+import dev.konraditurbe.osmosis.net.DatalinkProfile
 import org.junit.Test
 import org.junit.Assert.*
 
@@ -13,14 +14,14 @@ import org.junit.Assert.*
  */
 class DatalinkManifestTest {
 
-    private fun decode(fixture: String, port: Int): List<dev.konraditurbe.osmosis.core.CameraFile> {
+    private fun decode(fixture: String, profile: DatalinkProfile): List<dev.konraditurbe.osmosis.core.CameraFile> {
         val bytes = javaClass.classLoader!!.getResourceAsStream("manifests/$fixture")!!.readBytes()
-        return CameraSession(log = {}, port = port, tcpPoke = port == 9004).decodeManifestBlobForTest(bytes)
+        return CameraSession(log = {}, profile = profile).decodeManifestBlobForTest(bytes)
     }
 
     @Test
     fun nanoDecodesAll45() {
-        val files = decode("nano_45.bin", 9004)
+        val files = decode("nano_45.bin", DatalinkProfile.DJI_CAMERA)
         assertEquals("record count must match the manifest's declared u32 count", 45, files.size)
         // No duplicates — every record maps to a distinct path.
         assertEquals(45, files.map { it.path }.toHashSet().size)
@@ -37,7 +38,7 @@ class DatalinkManifestTest {
 
     @Test
     fun xtraDecodesAll13() {
-        val files = decode("xtra_13.bin", 10004)
+        val files = decode("xtra_13.bin", DatalinkProfile.XTRA_CAMERA)
         assertEquals(13, files.size)
         assertEquals(13, files.map { it.path }.toHashSet().size)
         // Xtra uses the CAM_ naming under DCIM/CAM_001/.

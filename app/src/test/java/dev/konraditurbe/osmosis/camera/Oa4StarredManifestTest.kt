@@ -28,7 +28,7 @@ import org.junit.Test
  */
 class Oa4StarredManifestTest {
 
-    private fun decode() = CameraSession(log = {}, port = 9004, tcpPoke = true)
+    private fun decode() = CameraSession(log = {})
         .decodeManifestForTest(
             javaClass.classLoader!!.getResourceAsStream("manifests/oa4_45.bin")!!.readBytes()
         )

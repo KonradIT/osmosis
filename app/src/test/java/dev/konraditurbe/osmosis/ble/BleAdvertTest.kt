@@ -49,6 +49,71 @@ class BleAdvertTest {
     private val action4 = hex("1400faaabbccddeeff")
 
     @Test
+    fun `paired Nano and Edge Pro capture selects the observed WiFi transports even when renamed`() {
+        // Manufacturer AD structures from btsnoop_nano_xtra.log. Keep the OUI and mask unit bytes.
+        // Android strips the type and little-endian company id before handing us the payload.
+        fun resolve(address: String, ad: String): CameraModel {
+            val bytes = hex(ad)
+            val cid = (bytes[2].toInt() and 0xff) or ((bytes[3].toInt() and 0xff) shl 8)
+            assertTrue(BleConstants.isDjiCompanyId(cid))
+            val decoded = BleAdvert.decode(bytes.copyOfRange(4, bytes.size))
+            val hit = CameraScanResults().record(address, "Renamed", decoded)!!
+            return CameraModel.resolve(hit.modelId, hit.name, hit.brand)
+        }
+
+        // mimo_nano_delete.pcap has TCP 7001 and UDP 9004.
+        val nano = resolve("8C:58:23:11:22:33", "0dffaa081900c08c582311223303")
+        assertEquals("Osmo Nano", nano.name)
+        assertEquals(9004, nano.datalinkPort)
+        assertEquals(7001, nano.datalink.tcpPokePort)
+        assertTrue(nano.tcpPoke)
+
+        // xtra_bulk_delete_2026-08-20.pcap has UDP 10004 and no TCP 7001.
+        val edge = resolve("EC:9E:EA:11:22:33", "0dffaaf71500faec9eea11223300")
+        assertEquals("Xtra Edge Pro", edge.name)
+        assertEquals(10004, edge.datalinkPort)
+        assertNull(edge.datalink.tcpPokePort)
+        assertFalse(edge.tcpPoke)
+    }
+
+    @Test
+    fun `a later scan response upgrades a name-only hit without losing the brand`() {
+        val scan = CameraScanResults()
+        val address = "EC:9E:EA:11:22:33"
+        val name = "XtraMuse-1234"
+        val first = scan.record(address, name, null)!!
+        assertNull(first.modelId)
+        assertFalse(scan.complete(address))
+        assertEquals("Xtra Muse", CameraModel.resolve(first.modelId, first.name, first.brand).name)
+        assertNull(scan.record(address, name, null))
+
+        // A renamed camera can look like a different model until the manufacturer data arrives.
+        val edge = BleAdvert.decode(hex("1500faec9eea11223300"))
+        val updated = scan.record(address, null, edge)!!
+        assertTrue(scan.complete(address))
+        assertEquals(name, updated.name)
+        assertEquals("Xtra Edge Pro", CameraModel.resolve(updated.modelId, updated.name, updated.brand).name)
+        assertNull(scan.record(address, null, edge))
+        assertNull(scan.record(address, name, null))
+    }
+
+    @Test
+    fun `an incomplete report cannot hide a later camera advert`() {
+        val scan = CameraScanResults()
+        val address = "8C:58:23:11:22:33"
+        assertNull(scan.record(address, null, null))
+        assertNull(scan.record(address, null, null))
+        assertEquals(1, scan.otherCount)
+        assertEquals(Brand.DJI, scan.record(address, null, BleAdvert.decode(nano))!!.brand)
+        assertEquals(0, scan.otherCount)
+        assertFalse(scan.complete(address))
+        val hit = scan.record(address, "Renamed", null)!!
+        assertEquals(Brand.DJI, hit.brand)
+        assertEquals(0x0019, hit.modelId)
+        assertTrue(scan.complete(address))
+    }
+
+    @Test
     fun `pocket 4 pro resolves through the new format`() {
         val d = BleAdvert.decode(pocket4Pro)
         assertTrue("flag bit at payload[5] should select the new format", d.newFormat)

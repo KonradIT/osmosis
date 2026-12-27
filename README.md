@@ -79,9 +79,9 @@ Not worth my time or money entertaining insane EU rules. So be it. No Play.
 | Osmo Nano | **Verified on hardware** |
 | Osmo Action 5 Pro / Xtra Edge Pro | **Verified on hardware** |
 | Osmo Action 6 | **Verified on hardware** |
-| Osmo Pocket 3 | **Verified on hardware** |
+| Osmo Pocket 3 / Xtra Muse | **Verified on hardware** |
 | Osmo Pocket 4 / 4 Pro | **Verified on hardware** |
-| Xtra Atto / Edge / Muse | Untested, should work |
+| Xtra Atto / Edge | Untested, should work |
 | Osmo Action 1 | **Verified on hardware** - separate branch `support-osmo-action-1`, thanks to @qdt2k2 @matthewgrzegorczyk for continued testing |
 | Osmo Action 4 | **Verified on hardware**, thanks to Ave @aveao for helping flip this to verified in https://github.com/KonradIT/osmosis/pull/37 |
 | Osmo 360 | Unplanned (needs Mimo to render 360 content) |

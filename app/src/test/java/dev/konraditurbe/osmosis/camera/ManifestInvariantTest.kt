@@ -18,34 +18,34 @@ class ManifestInvariantTest {
     private fun raw(f: String) =
         javaClass.classLoader!!.getResourceAsStream("manifests/$f")!!.readBytes()
 
-    /** (fixture, port, expected record count). The count guards against a silent under-read. */
+    /** (fixture, expected record count). The count guards against a silent under-read. */
     private val bodies = listOf(
-        Triple("nano_45.bin", 9004, 45),
-        Triple("nano_delete.bin", 9004, 45),
-        Triple("xtra_13.bin", 10004, 13),
-        Triple("xtra_delete.bin", 10004, 45),
-        Triple("oa6_sd_3.bin", 10004, 3),
-        Triple("oa6_internal_2.bin", 10004, 2),
-        Triple("op3_5_starred.bin", 9004, 5),
-        Triple("op3_9_pano.bin", 9004, 9),
-        Triple("op3_11_panos.bin", 9004, 11),
-        Triple("op3_15.bin", 9004, 15),
-        Triple("op3_29.bin", 9004, 29),
-        Triple("op4_45.bin", 9004, 45),
-        Triple("oa4_45.bin", 9004, 45),
+        "nano_45.bin" to 45,
+        "nano_delete.bin" to 45,
+        "xtra_13.bin" to 13,
+        "xtra_delete.bin" to 45,
+        "oa6_sd_3.bin" to 3,
+        "oa6_internal_2.bin" to 2,
+        "op3_5_starred.bin" to 5,
+        "op3_9_pano.bin" to 9,
+        "op3_11_panos.bin" to 11,
+        "op3_15.bin" to 15,
+        "op3_29.bin" to 29,
+        "op4_45.bin" to 45,
+        "oa4_45.bin" to 45,
     )
 
-    private fun decode(f: String, port: Int): List<CameraFile> =
-        CameraSession(log = {}, port = port, tcpPoke = port == 9004).decodeManifestBlobForTest(raw(f))
+    private fun decode(f: String): List<CameraFile> =
+        CameraSession(log = {}).decodeManifestBlobForTest(raw(f))
 
     @Test fun `record counts are exactly what the cameras hold`() {
-        for ((f, port, n) in bodies) assertEquals(f, n, decode(f, port).size)
+        for ((f, n) in bodies) assertEquals(f, n, decode(f).size)
     }
 
     /** The one that matters for an irreversible command: a deletable file's handle is the vouched one. */
     @Test fun `every deletable file has a handle the fit agrees with`() {
-        for ((f, port, _) in bodies) {
-            for (x in decode(f, port)) if (x.deletable) {
+        for ((f, _) in bodies) {
+            for (x in decode(f)) if (x.deletable) {
                 assertTrue("$f: ${x.name} deletable with handle 0", x.handle != 0L)
                 if (x.cmdHandle != 0L)
                     assertEquals("$f: ${x.name} deletable handle disagrees with the fit", x.cmdHandle, x.handle)
@@ -55,24 +55,24 @@ class ManifestInvariantTest {
 
     /** No two deletable files may address the same object — that is how the wrong file gets destroyed. */
     @Test fun `no two deletable files share a handle`() {
-        for ((f, port, _) in bodies) {
-            val handles = decode(f, port).filter { it.deletable }.map { it.handle }
+        for ((f, _) in bodies) {
+            val handles = decode(f).filter { it.deletable }.map { it.handle }
             assertEquals("$f: a delete handle is shared", handles.size, handles.toSet().size)
         }
     }
 
     /** Paths are the dedup key and the fetch address; a repeat means a cell fetches the wrong bytes. */
     @Test fun `every decoded path is unique`() {
-        for ((f, port, _) in bodies) {
-            val paths = decode(f, port).map { it.path }
+        for ((f, _) in bodies) {
+            val paths = decode(f).map { it.path }
             assertEquals("$f: a path repeats", paths.size, paths.toSet().size)
         }
     }
 
     /** Sizes and durations are unsigned; a negative one is a misread u32/u16 sign-extended. */
     @Test fun `sizes and durations are never negative`() {
-        for ((f, port, _) in bodies) {
-            for (x in decode(f, port)) {
+        for ((f, _) in bodies) {
+            for (x in decode(f)) {
                 assertTrue("$f: ${x.name} negative size ${x.sizeBytes}", x.sizeBytes >= 0)
                 assertTrue("$f: ${x.name} negative duration ${x.durationSec}", x.durationSec >= 0)
             }
@@ -85,8 +85,8 @@ class ManifestInvariantTest {
         // Not universal across bodies (some clips carry an unmapped resolution index → null label while
         // fps still reads), so this asserts the weaker, always-true direction: an fps implies the record
         // had a readable marker, which is what the delete/size reads also depend on.
-        for ((f, port, _) in bodies) {
-            for (x in decode(f, port)) if (x.resLabel != null) {
+        for ((f, _) in bodies) {
+            for (x in decode(f)) if (x.resLabel != null) {
                 assertTrue("$f: ${x.name} has fps but no handle — marker half-read", x.handle != 0L)
             }
         }
@@ -94,8 +94,8 @@ class ManifestInvariantTest {
 
     /** The two store-lists a carded camera returns are labelled 0 and 1, never anything else. */
     @Test fun `group is always 0 or 1`() {
-        for ((f, port, _) in bodies) {
-            for (x in decode(f, port)) assertTrue("$f: ${x.name} group=${x.group}", x.group == 0 || x.group == 1)
+        for ((f, _) in bodies) {
+            for (x in decode(f)) assertTrue("$f: ${x.name} group=${x.group}", x.group == 0 || x.group == 1)
         }
     }
 }

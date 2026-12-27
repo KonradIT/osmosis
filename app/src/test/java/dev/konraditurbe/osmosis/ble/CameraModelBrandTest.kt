@@ -1,7 +1,9 @@
 package dev.konraditurbe.osmosis.ble
 
+import dev.konraditurbe.osmosis.net.DatalinkProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -25,6 +27,16 @@ class CameraModelBrandTest {
     }
 
     @Test
+    fun `brand detection uses the catalog for bare product names`() {
+        for (name in listOf("Muse", "Atto", "Edge", "EdgePro", "Edge Pro")) {
+            assertEquals(Brand.XTRA, Brand.of(null, "$name-1234"))
+            assertEquals(DatalinkProfile.XTRA_CAMERA, CameraModel.resolve(null, "$name-1234").datalink)
+        }
+        assertEquals(Brand.UNKNOWN, Brand.of(null, "Ledger"))
+        assertEquals(Brand.DJI, Brand.of(null, "OsmoAction5Pro-Edge", djiCid = true))
+    }
+
+    @Test
     fun `same model id resolves differently per brand`() {
         val xtra = CameraModel.resolve(0x0015, "XtraEdgePro-C2D8", Brand.XTRA)
         val dji = CameraModel.resolve(0x0015, "OsmoAction5Pro-1234", Brand.DJI)
@@ -43,16 +55,68 @@ class CameraModelBrandTest {
     }
 
     @Test
-    fun `alternate flips the datalink config both ways`() {
-        val dji = CameraModel.resolve(0x0015, "OsmoAction5Pro-1234", Brand.DJI)
-        val alt = dji.alternate()
-        assertEquals(10004, alt.datalinkPort)
-        assertFalse(alt.tcpPoke)
-        assertFalse(alt.verified)
+    fun `the xtra muse is verified, the untested rebadges are not`() {
+        val muse = CameraModel.resolve(0x0020, "XtraMuse-1234", Brand.XTRA)
+        assertEquals("Xtra Muse", muse.name)
+        assertEquals(10004, muse.datalinkPort)
+        assertTrue("tested on hardware 2026-12-27", muse.verified)
 
-        val back = alt.alternate()
-        assertEquals(9004, back.datalinkPort)
-        assertTrue(back.tcpPoke)
+        assertFalse(CameraModel.resolve(0x0019, "XtraAtto-1234", Brand.XTRA).verified)
+        assertFalse(CameraModel.resolve(0x0014, "XtraEdge-1234", Brand.XTRA).verified)
+    }
+
+    @Test
+    fun `alternate changes only the transport in either direction`() {
+        val dji = CameraModel.resolve(0x0015, null, Brand.DJI)
+        val xtra = CameraModel.resolve(0x0015, null, Brand.XTRA)
+        assertEquals(xtra.datalink, dji.datalink.alternate)
+        assertEquals(dji.datalink, xtra.datalink.alternate)
+        assertTrue(dji.verified)
+        assertTrue(dji.gpsSync)
+        assertFalse(xtra.gpsSync)
+    }
+
+    @Test
+    fun `name and id select the same rebadge including verification and hardware features`() {
+        for ((id, name) in listOf(
+            0x0014 to "Edge", 0x0015 to "Edge Pro", 0x0019 to "Atto", 0x0020 to "Muse",
+        )) {
+            val byId = CameraModel.resolve(id, "Renamed", Brand.XTRA)
+            assertEquals("Xtra $name", byId.name)
+            assertEquals(DatalinkProfile.XTRA_CAMERA, byId.datalink)
+            assertEquals("osmo", byId.pairingToken)
+            assertFalse(byId.gpsSync)
+            for (missingId in listOf(null, 0x0099)) {
+                assertEquals(byId, CameraModel.resolve(missingId, "Xtra$name-1234", Brand.XTRA))
+                assertEquals(byId, CameraModel.resolve(missingId, name.lowercase(), Brand.XTRA))
+            }
+        }
+        assertTrue(CameraModel.resolve(null, "XtraMuse-1234", Brand.XTRA).singleSdStorage)
+        assertEquals(CameraModel.DJI_TYPE_ACTION5_PRO,
+            CameraModel.resolve(null, "XtraEdgePro-1234", Brand.XTRA).djiStreamType)
+    }
+
+    @Test
+    fun `a known advert wins over a conflicting name and aliases prefer the longer product`() {
+        assertEquals("Xtra Edge", CameraModel.resolve(0x0014, "XtraEdgePro-1234", Brand.XTRA).name)
+        assertEquals("Osmo Pocket 4 Pro", CameraModel.resolve(null, "OsmoPocket4P-1234").name)
+        assertEquals("Osmo Pocket 4", CameraModel.resolve(null, "Osmo Pocket 4").name)
+        assertEquals("Osmo Action 5 Pro", CameraModel.resolve(null, "OsmoAction5-1234").name)
+        assertTrue(CameraModel.resolve(null, "Osmo360-1234").wpa3)
+        assertTrue(CameraModel.resolve(0x0019, "OsmoPocket3-1234").powerTelemetry)
+        assertFalse(CameraModel.resolve(0x0020, "OsmoNano-1234").powerTelemetry)
+    }
+
+    @Test
+    fun `unknown devices still use their brand connection without gaining capabilities`() {
+        val xtra = CameraModel.resolve(null, "Xtra", Brand.XTRA)
+        assertEquals("Xtra", xtra.name)
+        assertEquals(DatalinkProfile.XTRA_CAMERA, xtra.datalink)
+        assertFalse(xtra.recognized)
+        assertFalse(xtra.verified)
+        assertFalse(xtra.livestream)
+        assertEquals(CameraModel.DEFAULT, CameraModel.resolve(null, null))
+        assertEquals(DatalinkProfile.DJI_CAMERA, CameraModel.DEFAULT.datalink)
     }
 
     @Test
@@ -78,6 +142,10 @@ class CameraModelBrandTest {
         assertTrue(mavic.isDrone)
         assertTrue(mavic.recognized)
         assertEquals("DJI FLY", mavic.pairingToken)
+        assertEquals(9003, mavic.datalinkPort)
+        assertFalse(mavic.tcpPoke)
+        assertNull(mavic.datalink.alternate)
+        assertFalse(CameraModel.resolve(null, "Mavic 3", Brand.DJI).isDrone)
     }
 
     @Test
