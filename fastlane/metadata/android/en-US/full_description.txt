@@ -11,7 +11,7 @@ Features:
 * Mark media as favourite on the camera, and filter the grid to favourites, photos or videos.
 * GPS sync: a foreground service streams the phone's location into the camera using the accessory protocol, so recordings carry a GPS track for later telemetry overlays.
 
-Supported hardware, verified on real devices: Osmo Nano, Osmo Action 5 Pro, Osmo Action 6 and Osmo Pocket 3. The same protocol is used by the Xtra-branded rebadges of those cameras (Atto, Edge, Edge Pro, Muse). Other cameras in the Osmo line are handled on a best-effort basis, and support for DJI drones using Quick Transfer is in progress.
+Supported hardware, verified on real devices: Osmo Nano, Osmo Action 4, Osmo Action 5 Pro, Osmo Action 6, Osmo Pocket 3, Osmo Pocket 4, Xtra Edge Pro and Xtra Muse. The other Xtra-branded rebadges (Atto, Edge) use the same protocol. Other cameras in the Osmo line are handled on a best-effort basis, and support for DJI drones using Quick Transfer is in progress.
 
 Privacy: Osmosis talks to the camera at 192.168.2.1 and to nothing else. There are no analytics, no accounts, no activation servers and no cloud upload; media never leaves the phone and the camera. The bundled network security configuration restricts cleartext traffic to the camera's local address.
 
