@@ -1,6 +1,7 @@
 package dev.konraditurbe.osmosis.camera
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -60,6 +61,29 @@ class ManifestRobustnessTest {
         val files = session().decodeManifestBlobForTest(raw("xtra_13.bin"))
         assertEquals(13, files.size)
         assertTrue("44/48 at marker+9 is a length, not a flag", files.none { it.starred })
+    }
+
+    @Test
+    fun `startup can finish early only on a complete captured store list`() {
+        for (fixture in listOf("nano_45.bin", "xtra_13.bin")) {
+            val camera = session()
+            val bytes = raw(fixture)
+            assertTrue(fixture, camera.hasCompleteList(bytes, ctr = 2))
+            assertFalse(fixture, camera.hasCompleteList(bytes, ctr = 1))
+            // The last 1,000 bytes contain the final chunk and omit earlier data chunks.
+            assertFalse(fixture, camera.hasCompleteList(bytes.copyOfRange(bytes.size - 1000, bytes.size), ctr = 2))
+            assertFalse(fixture, camera.hasCompleteList(bytes.copyOf(bytes.size / 2), ctr = 2))
+        }
+    }
+
+    @Test
+    fun `a complete retry is checked separately from the earlier answer on the same counter`() {
+        val camera = session()
+        val earlier = raw("nano_45.bin")
+        val retried = raw("xtra_13.bin")
+        assertTrue(camera.hasCompleteList(earlier + retried, ctr = 2, from = earlier.size))
+        val partial = retried.copyOfRange(retried.size - 1000, retried.size)
+        assertFalse(camera.hasCompleteList(earlier + partial, ctr = 2, from = earlier.size))
     }
 
     /** The Nano decode still works end to end; nano_45.bin predates favouriting, so none are starred. */

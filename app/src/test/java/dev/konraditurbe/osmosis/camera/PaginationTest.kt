@@ -24,6 +24,15 @@ class PaginationTest {
 
     private val dl = CameraSession(log = {})
 
+    @Test
+    fun `startup order keeps each store selector paired with its request counter`() {
+        val sd = CameraSession.StoreQuery(1, 0x00000001)
+        val internal = CameraSession.StoreQuery(2, 0x40000001)
+        assertEquals(internal to sd, dl.newestPageQueries(OffloadStartup.FAST_INTERNAL_FIRST))
+        assertEquals(sd to internal, dl.newestPageQueries(OffloadStartup.STANDARD))
+        assertEquals(sd to internal, dl.newestPageQueries(OffloadStartup.FAST_CONTROL_FIRST))
+    }
+
     /** The count in every list request; not readable from here, so the literal is repeated. */
     private val pageSize = 45
 

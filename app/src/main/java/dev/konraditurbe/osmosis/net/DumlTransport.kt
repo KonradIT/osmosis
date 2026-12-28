@@ -108,6 +108,7 @@ class DumlTransport(
         } else DatagramSocket()
         sock.soTimeout = 200
         sessionId = Random.nextInt(0x1000, 0xFFFE)
+        udpSeq = 0
         // Fresh base per connect, 8-aligned — see [baseSeq]. camChannel starts here because until the
         // peer says otherwise, the only sequence space either side knows about is the one we proposed.
         baseSeq = Random.nextInt(0x1000, 0xF000) and 0xFFF8
@@ -121,13 +122,20 @@ class DumlTransport(
      * Returns the accepted reply datagram, or null if nothing ever came back — which is how the caller
      * tells "no media" apart from "wrong UDP port for this device" and retries the alternate.
      */
-    fun handshake(payload: ByteArray, attempts: Int = 20): ByteArray? {
+    fun handshake(payload: ByteArray, attempts: Int = 20, immediate: Boolean = false): ByteArray? {
+        fun accepted(packet: ByteArray) = packet.size >= 8 && packet[6].toInt() == 0x00
         repeat(attempts) {
+            if (!isOpen) return null
             sendRaw(0x00, payload)
-            for (r in recvAll(350)) if (r.size >= 8 && (r[6].toInt() and 0xFF) == 0x00) return r
+            val replies = if (immediate) recvUntil(350, ::accepted) else recvAll(350)
+            replies.firstOrNull(::accepted)?.let { return it }
         }
         return null
     }
+
+    fun isPeerStatus(packet: ByteArray): Boolean =
+        packet.size == 34 && (packet[8] != 0.toByte() || packet[9] != 0.toByte()) &&
+            matchesSessionHeader(packet, sessionId, type = 0x01)
 
     /**
      * Start our send sequence at the peer's channel + 8, once heartbeats have taught us the channel.
@@ -196,15 +204,17 @@ class DumlTransport(
     fun sendDuml(
         set: Int, cmd: Int, payload: ByteArray,
         receiverType: Int, receiverId: Int, cmdType: Int = 2,
-    ) {
+    ): Int {
+        val requestSeq = dumlSeq
         cmdCounter++
         val rt = routingHeader()
         val target = 0x02 or (((receiverId shl 5) or receiverType) shl 8)
         val type = (cmdType shl 5) or (set shl 8) or (cmd shl 16)
-        val duml = DjiMessage(target, dumlSeq, type, payload).encode()
+        val duml = DjiMessage(target, requestSeq, type, payload).encode()
         dumlSeq = (dumlSeq + 1) and 0xFFFF
         val pkt = udpHeader(0x05, rt.size + duml.size) + rt + duml
         if (sendPacket(pkt)) advance()
+        return requestSeq
     }
 
     /**
@@ -238,15 +248,40 @@ class DumlTransport(
 
     // ---- receive -----------------------------------------------------------------------------------
 
-    fun recvAll(durationMs: Long): List<ByteArray> {
+    fun recvAll(durationMs: Long): List<ByteArray> = receive(durationMs, null)
+
+    /** Receive valid packets for this session until a step completes or its deadline passes. */
+    fun recvUntil(durationMs: Long, complete: (ByteArray) -> Boolean): List<ByteArray> =
+        receive(durationMs, complete)
+
+    private fun receive(durationMs: Long, complete: ((ByteArray) -> Boolean)?): List<ByteArray> {
         val out = ArrayList<ByteArray>()
         val deadline = System.nanoTime() + durationMs * 1_000_000
         val buf = ByteArray(65536)
-        while (System.nanoTime() < deadline) {
-            try {
+        var timeoutMs = 200
+        try {
+            while (isOpen) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) break
                 val p = DatagramPacket(buf, buf.size)
-                sock.receive(p)
+                try {
+                    if (complete != null) {
+                        val nextTimeout = ((remaining + 999_999) / 1_000_000).coerceIn(1, 200).toInt()
+                        if (nextTimeout != timeoutMs) {
+                            sock.soTimeout = nextTimeout
+                            timeoutMs = nextTimeout
+                        }
+                    }
+                    sock.receive(p)
+                } catch (_: java.net.SocketTimeoutException) {
+                    continue
+                } catch (_: java.io.IOException) {
+                    break
+                }
+                if (complete != null && (p.address != peer || p.port != port)) continue
                 val data = p.data.copyOf(p.length)
+                // Never let an old session advance an early wait or overwrite the new channel.
+                if (complete != null && !matchesSessionHeader(data, sessionId)) continue
                 out.add(data)
                 if (data.size >= 10) {
                     val ch = (data[8].toInt() and 0xFF) or ((data[9].toInt() and 0xFF) shl 8)
@@ -260,11 +295,10 @@ class DumlTransport(
                     peerCursor = (data[10].toInt() and 0xFF) or ((data[11].toInt() and 0xFF) shl 8)
                     peerDownloadCursor = (data[18].toInt() and 0xFF) or ((data[19].toInt() and 0xFF) shl 8)
                 }
-            } catch (_: java.net.SocketTimeoutException) {
-                // keep polling until the deadline
-            } catch (_: Exception) {
-                break
+                if (complete?.invoke(data) == true) break
             }
+        } finally {
+            if (timeoutMs != 200 && isOpen) runCatching { sock.soTimeout = 200 }
         }
         return out
     }
@@ -346,8 +380,34 @@ class DumlTransport(
          * some replies inside a `0x51/0x01` tunnel frame, and skipping the outer frame skips the payload
          * with it. Verifying both CRCs is what makes byte-at-a-time scanning safe from false positives.
          */
-        fun scanFrames(raw: ByteArray): List<Triple<Int, Int, ByteArray>> {
-            val out = ArrayList<Triple<Int, Int, ByteArray>>()
+        fun scanFrames(raw: ByteArray): List<Triple<Int, Int, ByteArray>> = buildList {
+            scanDumlFrames(raw) { at, len ->
+                add(Triple(raw[at + 9].toInt() and 0xFF, raw[at + 10].toInt() and 0xFF,
+                    raw.copyOfRange(at + 11, at + len - 2)))
+                false
+            }
+        }
+
+        /** A reply to this app's specific request, including its endpoint and sequence. */
+        internal fun hasResponse(raw: ByteArray, set: Int, cmd: Int, sender: Int, seq: Int): Boolean =
+            scanDumlFrames(raw) { i, len ->
+                len > 13 && (raw[i + 4].toInt() and 0xFF) == sender && raw[i + 5].toInt() == 0x02 &&
+                    ((raw[i + 6].toInt() and 0xFF) or ((raw[i + 7].toInt() and 0xFF) shl 8)) == seq &&
+                    raw[i + 8].toInt() and 0x80 != 0 &&
+                    (raw[i + 9].toInt() and 0xFF) == set && (raw[i + 10].toInt() and 0xFF) == cmd
+            }
+
+        internal fun matchesSessionHeader(packet: ByteArray, sessionId: Int, type: Int? = null): Boolean {
+            if (packet.size < 8) return false
+            val length = (packet[0].toInt() and 0xFF) or ((packet[1].toInt() and 0x3F) shl 8)
+            val session = (packet[2].toInt() and 0xFF) or ((packet[3].toInt() and 0xFF) shl 8)
+            if (length != packet.size || session != sessionId || (type != null && packet[6].toInt() != type)) return false
+            var checksum = 0
+            for (i in 0..6) checksum = checksum xor (packet[i].toInt() and 0xFF)
+            return checksum == (packet[7].toInt() and 0xFF)
+        }
+
+        private inline fun scanDumlFrames(raw: ByteArray, visit: (offset: Int, length: Int) -> Boolean): Boolean {
             var i = 0
             while (i + 13 <= raw.size) {
                 if ((raw[i].toInt() and 0xFF) != 0x55) { i++; continue }
@@ -358,13 +418,10 @@ class DumlTransport(
                 val body = raw.copyOfRange(i, i + len - 2)
                 val want = (raw[i + len - 2].toInt() and 0xFF) or ((raw[i + len - 1].toInt() and 0xFF) shl 8)
                 if (DjiCrc.computeCrc16(body) != want) { i++; continue }
-                out.add(Triple(
-                    raw[i + 9].toInt() and 0xFF, raw[i + 10].toInt() and 0xFF,
-                    raw.copyOfRange(i + 11, i + len - 2),
-                ))
+                if (visit(i, len)) return true
                 i++
             }
-            return out
+            return false
         }
 
         /**

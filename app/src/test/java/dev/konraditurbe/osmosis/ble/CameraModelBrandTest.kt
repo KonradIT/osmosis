@@ -1,5 +1,6 @@
 package dev.konraditurbe.osmosis.ble
 
+import dev.konraditurbe.osmosis.camera.OffloadStartup
 import dev.konraditurbe.osmosis.net.DatalinkProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,11 +47,13 @@ class CameraModelBrandTest {
         assertEquals(10004, xtra.datalinkPort)
         assertFalse(xtra.tcpPoke)
         assertTrue(xtra.verified)
+        assertEquals(OffloadStartup.FAST_CONTROL_FIRST, xtra.startup)
 
         // Genuine DJI: DJI-standard config, now tester-confirmed on real hardware.
         assertEquals("Osmo Action 5 Pro", dji.name)
         assertEquals(9004, dji.datalinkPort)
         assertTrue(dji.tcpPoke)
+        assertEquals(OffloadStartup.STANDARD, dji.startup)
         assertTrue("a real Action 5 Pro browses + downloads on 9004 (tester-confirmed)", dji.verified)
     }
 
@@ -58,6 +61,7 @@ class CameraModelBrandTest {
     fun `the xtra muse is verified, the untested rebadges are not`() {
         val muse = CameraModel.resolve(0x0020, "XtraMuse-1234", Brand.XTRA)
         assertEquals("Xtra Muse", muse.name)
+        assertEquals(OffloadStartup.STANDARD, muse.startup)
         assertEquals(10004, muse.datalinkPort)
         assertTrue("tested on hardware 2026-12-27", muse.verified)
 
@@ -125,6 +129,9 @@ class CameraModelBrandTest {
         assertEquals(9004, nano.datalinkPort)
         assertTrue(nano.tcpPoke)
         assertTrue(nano.verified)
+        assertEquals(OffloadStartup.FAST_INTERNAL_FIRST, nano.startup)
+        val atto = CameraModel.resolve(0x0019, "XtraAtto-C2D8", Brand.XTRA)
+        assertEquals(OffloadStartup.STANDARD, atto.startup)
     }
 
     @Test

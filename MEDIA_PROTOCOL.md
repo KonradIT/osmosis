@@ -86,6 +86,19 @@ the brand selects the camera transport
 - **Two advert formats.** Pocket 4 carries the classic model byte. Pocket 4 Pro uses the newer form: flag bit at payload byte 5 marks a 16-bit product type at bytes 10–11 (`218` = Pocket 4 Pro). A client reading only the classic field sees `0x0000` for the Pro.
 - **Unrecognised camera** — ask before connecting, use WPA2 and try the brand's datalink first (DJI by default). Retry the other camera profile only if the handshake fails. Only the confirmed Mavic 3 id selects the drone flow in Osmosis.
 
+### Offload startup
+
+The product catalog enables shorter waits for two tested connection sequences. The Osmo Nano
+requests internal storage first to give the dock SD card time to mount. The Xtra Edge Pro tries
+`0x01/0x01` playback first and checks the playback bit before falling back to `0x02/0x0c`.
+Both keep the scheduled BLE reads if early replies are missing. A store can finish a receive
+window early only when CRC-valid chunks run from zero through the final chunk and the record
+count matches the manifest header. Each retry is checked against its own frames.
+
+Use the Android intent extra `--ez legacyconnect true` to compare standard timing and command
+order on the same build. Set it to `false` to restore the catalog defaults. Compare the `CONNECT`
+log entries for each attempt, from `started` to `gallery_ready`.
+
 ### Media layout
 
 | Camera | Path shape | Handle base / step | Store → `/v2?storage=` | Proxy ext | Star flag |
@@ -385,8 +398,8 @@ the list ordinal.
 | Pocket 3 | microSD (only store) | `0x00040000` / `0x10` | `0` |
 | Action 4 | microSD (only store) | `0x00040000` / `0x10` | `0` |
 
-Two stores in one blob = two lists back to back, SD first, each opening with its own
-`[u32-LE count][u32-LE size][u32-LE ts]…` header. The leading count covers only the first list.
+Split the two stores by echoed request counter (1 for SD, 2 for internal) regardless of query order.
+Each list opens with its own `[u32-LE count][u32-LE size][u32-LE ts]…` header.
 
 Custom Folder/File naming (`DCIM/DJI_001_OA5/DJI_…_D_DOA5.MP4`, `…_D_OP3.MP4`, `…_D_A01.MP4`)
 decodes identically — paths are read by length.
@@ -694,7 +707,8 @@ empty-payload transport ACK before the real reply — skip it.
 
 ### 4. Handshake *(not DUML — routing payload)*
 - UDP packet type `0x00`, payload `b88764006400c005140000640000019001c005140000640014006400c00514000064000101040102`
-- Response: type `0x00` echo. Drain heartbeats, read `camera_channel` from heartbeat routing `[8:10]`; app UDP seq starts at `camera_channel + 8`.
+- The first two payload bytes are a fresh, 8-aligned sequence base. The type `0x00` acceptance can be only nine bytes long. Read `camera_channel` from the first status packet at `[8:10]` and start the app UDP sequence at `camera_channel + 8`.
+- Check for a stale channel during setup. Sequence values in later media packets can change during a healthy transfer.
 
 ### 5. Device info
 - Cmd Set / ID: `0x00` / `0x81`  ·  App → DM368(`0x08`, id 2)  ·  `cmd_type 4`

@@ -7,6 +7,15 @@ import dev.konraditurbe.osmosis.net.DatalinkProfile
 import dev.konraditurbe.osmosis.net.DumlSession
 import dev.konraditurbe.osmosis.net.DumlTransport
 
+/** Only opt in where the shorter waits and command order have been tested together. */
+enum class OffloadStartup {
+    STANDARD,
+    FAST_INTERNAL_FIRST,
+    FAST_CONTROL_FIRST;
+
+    val fast: Boolean get() = this != STANDARD
+}
+
 /**
  * A media session with an **Osmo camera** — registration, the CompositePack media list (`0x00/0x26`)
  * and every per-file command (delete, favourite, burst expand, highlights).
@@ -24,6 +33,8 @@ import dev.konraditurbe.osmosis.net.DumlTransport
 class CameraSession(
     log: (String) -> Unit,
     profile: DatalinkProfile = DatalinkProfile.DJI_CAMERA,
+    private val startup: OffloadStartup = OffloadStartup.STANDARD,
+    private val onConnectStage: ((String) -> Unit)? = null,
 ) : DumlSession(log, profile) {
 
     init {
@@ -311,16 +322,25 @@ class CameraSession(
      * Shared by [fetchFileList] and the delete flow — the delete re-runs this so it rides the same
      * fresh, in-window session the list does.
      */
-    private fun openAndRegister(ip: String, subscribe: Boolean = true): Boolean {
-        if (!openDatalink(ip)) return false
+    private fun openAndRegister(ip: String, subscribe: Boolean = true, initial: Boolean = false): Boolean {
+        val quickStart = initial && startup.fast
+        if (!openDatalink(ip, fast = quickStart, onStage = onConnectStage.takeIf { initial })) return false
+        val fast = quickStart && !sequenceSpaceMismatch
 
         // Registration.
         sendDuml(0x00, 0x81, appDeviceInfo(), receiverType = 0x08, receiverId = 2, cmdType = 4)
-        recvAll(400); sendAck()
-        sendDuml(0x00, 0x88, APP_PRESENCE, receiverType = 0x08, receiverId = 1)
-        recvAll(400); sendAck()
-        sendDuml(0x03, 0xDA, hex("05ffffffff"), receiverType = 0x03, receiverId = 0)
-        recvAll(400); sendAck()
+        // Device info is itself a reply. Give it a short lead, then use the presence ACK to
+        // advance. A missing ACK still gets the original registration timeout.
+        if (fast) {
+            parseStatus(tx.recvUntil(50) { false })
+            sendAck()
+        } else {
+            recvAll(400); sendAck()
+        }
+        val presenceSeq = sendDuml(0x00, 0x88, APP_PRESENCE, receiverType = 0x08, receiverId = 1)
+        waitForStartupReply(400, 0x00, 0x88, 0x28, presenceSeq, fast)
+        val gimbalSeq = sendDuml(0x03, 0xDA, hex("05ffffffff"), receiverType = 0x03, receiverId = 0)
+        waitForStartupReply(400, 0x03, 0xDA, 0x03, gimbalSeq, fast)
         // Status subscriptions only feed the live pill; the delete session skips them to save ~4 s.
         if (subscribe) {
             // Back to back, like Mimo (all 80 of its frames inside 258 ms), then drain once. Waiting
@@ -330,18 +350,40 @@ class CameraSession(
             for ((i, p) in paramSubs.withIndex()) {
                 sendDuml(0x00, 0x99, subscription(p, subId), receiverType = 0x08, receiverId = 1)
                 subId++
-                if (i % 8 == 7) { recvAll(20); sendAck() }   // let the socket breathe, keep the ACKs flowing
+                if (i % 8 == 7) {
+                    if (fast) parseStatus(tx.recvUntil(20) { false }) else recvAll(20)
+                    sendAck()
+                }
                 onFetchProgress?.invoke(22 + (i * 20) / paramSubs.size)
             }
-            repeat(4) { recvAll(400); sendAck() }
+            if (fast) {
+                // Subscription updates can continue during clock sync and playback.
+                parseStatus(tx.recvUntil(150) { false })
+                sendAck()
+            } else {
+                repeat(4) { recvAll(400); sendAck() }
+            }
         }
+        if (initial) onConnectStage?.invoke("registered")
         return true
+    }
+
+    private fun waitForStartupReply(timeout: Long, set: Int, cmd: Int, from: Int, seq: Int, fast: Boolean) {
+        if (fast) {
+            parseStatus(tx.recvUntil(timeout) { DumlTransport.hasResponse(it, set, cmd, from, seq) })
+        } else {
+            recvAll(timeout)
+        }
+        sendAck()
     }
 
     /** Handshake + register + list. Socket stays open on success. Empty list on failure. */
     override fun fetchFileList(ip: String): List<CameraFile> {
-        if (!openAndRegister(ip)) return emptyList()
-        runCatching { syncTime() }   // set the camera clock + timezone to the phone's, on every connect
+        if (!openAndRegister(ip, initial = true)) return emptyList()
+        // Recovery sessions keep the full waits, even on cameras with a faster initial connection.
+        val mode = if (sequenceSpaceMismatch) OffloadStartup.STANDARD else startup
+        runCatching { syncTime(mode.fast) }
+        onConnectStage?.invoke("clock_exchange_done")
         onFetchProgress?.invoke(50)
 
         // Enter playback BEFORE asking for the list.
@@ -355,7 +397,8 @@ class CameraSession(
         // make a moment later, it is idempotent, and [startKeepAlive] skips it when it already holds.
         // Runs on this thread, which is the session thread and the only one sending right now, so the
         // sequence-interleaving rule that puts this on the keep-alive thread still holds.
-        enterPlaybackConfirmed()
+        val inPlayback = enterPlaybackConfirmed(mode)
+        onConnectStage?.invoke(if (inPlayback) "playback_ready" else "playback_unconfirmed")
 
         // A retry on an empty answer — but gated on the stale-session signature, not blind. The old
         // ungated retry (removed once, see git history) could not tell "answered nothing" from
@@ -376,7 +419,7 @@ class CameraSession(
         // One retry in a fresh session is the camera-side remedy for a wedged transfer, and the
         // trace is logged because the message alone has never been enough to locate a throw. A
         // second crash propagates: the caller logs it with frames and stops blaming the card.
-        var result = runCatching { queryNewestPage() }
+        var result = runCatching { queryNewestPage(mode) }
         if (result.isFailure) {
             val err = result.exceptionOrNull()!!
             log("datalink: list collection CRASHED (${err::class.java.name}: ${err.message}) — " +
@@ -395,7 +438,9 @@ class CameraSession(
             }
         }
         var files = result.getOrElse { throw it }
-        if (files.isEmpty() && sequenceSpaceMismatched()) {
+        // Download and video packets can advance their own sequence during a healthy transfer.
+        // Only a mismatch observed while opening the channel is evidence of a stale session.
+        if (files.isEmpty() && sequenceSpaceMismatch) {
             // One more fresh session — but "once" means one more [openAndRegister], not one handshake:
             // [openDatalink] above may already have run its full re-handshake ladder before it gave up
             // and continued on the stale peer, and this call runs the ladder again. A camera that never
@@ -409,13 +454,15 @@ class CameraSession(
                 runCatching { syncTime() }
                 enterPlaybackConfirmed()
                 files = queryNewestPage()
-                if (files.isEmpty() && sequenceSpaceMismatched())
+                if (files.isEmpty() && sequenceSpaceMismatch)
                     log("datalink: re-handshake landed on the mismatch again — the camera is holding the " +
                         "old session; a power-cycle is the remaining option")
             } else {
                 log("datalink: re-handshake FAILED — keeping the empty list")
             }
         }
+
+        onConnectStage?.invoke("first_page_decoded")
 
         // Seed lazy-pagination state: dedup set + one cursor per store, each the oldest handle in that
         // store's slice of this page. A store with nothing on it keeps its newest-page selector and
@@ -448,53 +495,112 @@ class CameraSession(
     private fun holdPlayback() =
         sendDuml(0x00, 0x88, APP_PRESENCE, receiverType = 0x08, receiverId = 1)
 
-    /**
-     * The fast initial load: SD query, release of its transfer, internal query, for the newest ~45
-     * files of each store. Older pages are lazy — the grid's infinite scroll calls [fetchNextPage].
-     */
-    private fun queryNewestPage(): List<CameraFile> {
-        // Byte-identical to the proven newest-page blob (PaginationTest pins it); built through listCmd
-        // so a debug page size reaches the first page too.
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, NEWEST_SD), receiverType = 0x01, receiverId = 0)
+    internal data class StoreQuery(val counter: Int, val cursor: Long)
+
+    internal fun newestPageQueries(mode: OffloadStartup): Pair<StoreQuery, StoreQuery> {
+        val sd = StoreQuery(SD_QUERY_CTR, NEWEST_SD)
+        val internal = StoreQuery(INTERNAL_QUERY_CTR, NEWEST_INTERNAL)
+        // Listing internal storage first gives a docked card time to mount.
+        return if (mode == OffloadStartup.FAST_INTERNAL_FIRST) internal to sd else sd to internal
+    }
+
+    /** Fetch the newest page from each store. Older pages load on scroll. */
+    private fun queryNewestPage(mode: OffloadStartup = OffloadStartup.STANDARD): List<CameraFile> {
+        val (first, second) = newestPageQueries(mode)
         val blob = java.io.ByteArrayOutputStream()
         storeEnded.clear(); unansweredPages = 0
-        collectPage(blob, NEWEST_INTERNAL, batches = 15, sdHold = true, internalHold = true) { batch, count, changed ->
+        onConnectStage?.invoke("first_page_requested")
+        collectPage(blob, first, second, batches = 15, firstHold = true, secondHold = true, fast = mode.fast) { batch, count, changed ->
             holdPlayback()
             if (changed) log("datalink: $count files (batch $batch)")
             onFetchProgress?.invoke((55 + batch * 6).coerceAtMost(95))
         }
-        return collectStores(retryUnusableStores(blob))
+        return collectStores(retryUnusableStores(blob, fastSd = mode == OffloadStartup.FAST_INTERNAL_FIRST))
     }
 
-    /**
-     * Collect one two-store page into [blob], batch-paced (first load, fresh-session page). The SD
-     * query is already out. Its transfer is released once its answer is in, then the internal store is
-     * asked with [internalCursor] and its transfer run the same way; the page is over when that one is
-     * released. With stores that answer at once: SD release on batch 1, internal query on batch 2,
-     * internal release and the end of the page on batch 3, as it always was.
-     */
+    /** Collect both stores, releasing the first transfer before sending the second query. */
     private fun collectPage(
-        blob: java.io.ByteArrayOutputStream, internalCursor: Long, batches: Int,
-        sdHold: Boolean, internalHold: Boolean, perBatch: (batch: Int, count: Int, changed: Boolean) -> Unit = { _, _, _ -> },
+        blob: java.io.ByteArrayOutputStream, first: StoreQuery, second: StoreQuery, batches: Int,
+        firstHold: Boolean, secondHold: Boolean, fast: Boolean = false,
+        perBatch: (batch: Int, count: Int, changed: Boolean) -> Unit = { _, _, _ -> },
     ) {
-        val sd = transferByBatch(SD_QUERY_CTR, sdHold)
-        val internal = transferByBatch(INTERNAL_QUERY_CTR, internalHold)
-        var internalAskedAt = -1
-        var internalFrom = 0
+        val firstTransfer = transferByBatch(first.counter, firstHold)
+        val secondTransfer = transferByBatch(second.counter, secondHold)
+        sendListQuery(first)
+        var secondAskedAt = -1
+        var queryStart = 0
         var lastCount = -1
         for (batch in 0 until batches) {
-            for (r in recvAll(800)) blob.write(r); sendAck()
+            val active = if (secondAskedAt < 0) first else second
+            val complete = receiveListBatch(blob, active.counter, queryStart, fast, windowMs = 800)
+            if (!tx.isOpen) break
             val raw = blob.toByteArray()
-            val count = distinctPaths(blob)
+            val count = countMediaPaths(manifestBytes(raw))
             perBatch(batch, count, count != lastCount)
             lastCount = count
-            if (!sd.released) stepTransfer(sd, batch, raw)
-            else if (internalAskedAt < 0) {
-                sendDuml(0x00, 0x26, listCmd(INTERNAL_QUERY_CTR, internalCursor), receiverType = 0x01, receiverId = 0)
-                internalAskedAt = batch
-                internalFrom = raw.size                    // frames before this belong to an earlier transfer
-            } else if (stepTransfer(internal, batch - internalAskedAt, raw, internalFrom)) break
+            if (!firstTransfer.released) {
+                stepTransfer(firstTransfer, if (complete) maxOf(batch, 1) else batch, raw)
+                if (!fast || !firstTransfer.released) continue
+            }
+            if (secondAskedAt < 0) {
+                sendListQuery(second)
+                secondAskedAt = batch
+                queryStart = raw.size
+            } else if (stepTransfer(secondTransfer, batch - secondAskedAt, raw, queryStart)) break
         }
+    }
+
+    private fun sendListQuery(query: StoreQuery) =
+        sendDuml(0x00, 0x26, listCmd(query.counter, query.cursor), receiverType = 0x01, receiverId = 0)
+
+    /** Keep the existing batch deadline for slow or empty replies. ACK sooner while data streams. */
+    private fun receiveListBatch(
+        blob: java.io.ByteArrayOutputStream, ctr: Int, from: Int, fast: Boolean, windowMs: Long,
+    ): Boolean {
+        if (!fast) {
+            for (packet in recvAll(windowMs)) blob.write(packet)
+            sendAck()
+            return false
+        }
+        repeat(4) {
+            var complete = false
+            tx.recvUntil(windowMs / 4) { packet ->
+                blob.write(packet)
+                // A final data chunk can close the batch. A control/state frame cannot.
+                complete = scanFrames(packet).any { (set, id, p) ->
+                    set == 0x00 && id == 0x27 && p.size > 10 && p[0].toInt() == 0x4A &&
+                        p[1].toInt() == 0x01 && (p[4].toInt() and 0xFF) == ctr &&
+                        p[3].toInt() and 0x10 != 0
+                } && hasCompleteList(blob.toByteArray(), ctr, from)
+                complete
+            }
+            if (complete) {
+                // The download window can advance in the status frame right after the last chunk.
+                tx.recvUntil(25) { packet -> blob.write(packet); tx.isPeerStatus(packet) }
+            }
+            sendAck()
+            if (complete || !tx.isOpen) return complete
+        }
+        return false
+    }
+
+    internal fun hasCompleteList(raw: ByteArray, ctr: Int, from: Int = 0): Boolean {
+        var next = 0
+        var last = false
+        val body = java.io.ByteArrayOutputStream()
+        val packets = if (from == 0) raw else raw.copyOfRange(from, raw.size)
+        for ((set, id, p) in scanFrames(packets)) {
+            if (set != 0x00 || id != 0x27 || p.size <= 10 || p[0].toInt() != 0x4A ||
+                p[1].toInt() != 1 || (p[4].toInt() and 0xFF) != ctr) continue
+            val index = (p[6].toInt() and 0xFF) or ((p[7].toInt() and 0xFF) shl 8)
+            if (index != next++ || last) return false
+            last = p[3].toInt() and 0x10 != 0
+            body.write(p, 10, p.size - 10)
+        }
+        if (!last || body.size() < 4) return false
+        val bytes = body.toByteArray()
+        val declared = u32le(bytes, 0)
+        return declared in 1..COUNT_MAX.toLong() && countMediaPaths(bytes).toLong() == declared
     }
 
     /** A store's transfer for the batch-paced paths (~800 ms a step). */
@@ -516,7 +622,7 @@ class CameraSession(
      */
     private fun stepTransfer(t: ListTransfer, step: Int, raw: ByteArray, from: Int = 0): Boolean {
         val name = if (t.ctr == SD_QUERY_CTR) "SD" else "internal"
-        val bytes = manifestBytes(raw, requestCtr = t.ctr)
+        val bytes = manifestBytes(raw, requestCtr = t.ctr, from = from)
         val records = countMediaPaths(bytes)
         var answer = answerState(raw, t.ctr, from)
         // Where the body writes a count, every declared record being in settles it, flag or no flag.
@@ -584,7 +690,7 @@ class CameraSession(
      * The damaged answer's data chunks are stripped from the blob afterwards, so the reassembled slice
      * is the retry's alone — not garbage-head plus clean tail.
      */
-    private fun retryUnusableStores(blob: java.io.ByteArrayOutputStream): ByteArray {
+    private fun retryUnusableStores(blob: java.io.ByteArrayOutputStream, fastSd: Boolean): ByteArray {
         val first = blob.toByteArray()
         val defects = LinkedHashMap<Int, String>()
         for (ctr in listOf(SD_QUERY_CTR, INTERNAL_QUERY_CTR)) {
@@ -595,33 +701,34 @@ class CameraSession(
             }
             if (defect != null) defects[ctr] = defect
         }
-        if (defects.isEmpty()) return first
+        if (defects.isEmpty() || !tx.isOpen) return first
         // Each retry's own frames start where the previous answer ended; the damaged chunks live
         // before that mark and get stripped once the retries are in.
         val marks = HashMap<Int, Int>()
         for ((ctr, defect) in defects) {
             val name = if (ctr == SD_QUERY_CTR) "SD" else "internal"
             log("datalink: $name store $defect — re-asking once")
-            marks[ctr] = blob.size()
-            sendDuml(0x00, 0x26, listCmd(ctr, if (ctr == SD_QUERY_CTR) NEWEST_SD else NEWEST_INTERNAL),
-                receiverType = 0x01, receiverId = 0)
+            val from = blob.size()
+            marks[ctr] = from
+            val started = System.nanoTime()
+            sendListQuery(StoreQuery(ctr, if (ctr == SD_QUERY_CTR) NEWEST_SD else NEWEST_INTERNAL))
             val t = transferByBatch(ctr)
             for (batch in 0 until 6) {
-                for (r in recvAll(700)) blob.write(r); sendAck()
+                val complete = receiveListBatch(blob, ctr, from, fast = fastSd && ctr == SD_QUERY_CTR, windowMs = 700)
+                if (!tx.isOpen) break
                 holdPlayback()
-                // Judge this query by its own frames: the blob still holds the first, unusable answer.
-                if (!t.released) stepTransfer(t, batch, blob.toByteArray(), from = marks[ctr]!!)
+                if (!t.released) stepTransfer(t, if (complete) maxOf(batch, 1) else batch, blob.toByteArray(), from)
+                if (complete) break
             }
             val again = blob.toByteArray()
             // Judge the retry by its own frames only: the blob still holds the damaged answer, whose
             // chunks would inflate the count until stripDamagedChunks removes them below.
-            val n = countMediaPaths(manifestBytes(again.copyOfRange(marks[ctr]!!, again.size), requestCtr = ctr))
-            val still = seqDamage(again, ctr, from = marks[ctr]!!)
-            log("datalink: $name retry -> $n record(s)" + (still?.let { " (still $it — keeping what arrived)" } ?: ""))
+            val n = countMediaPaths(manifestBytes(again, requestCtr = ctr, from = from))
+            val still = seqDamage(again, ctr, from)
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            log("datalink: $name retry -> $n record(s) in $elapsedMs ms" + (still?.let { " (still $it — keeping what arrived)" } ?: ""))
         }
-        var out = blob.toByteArray()
-        for ((ctr, mark) in marks) out = stripDamagedChunks(out, ctr, mark)
-        return out
+        return stripDamagedChunks(blob.toByteArray(), marks)
     }
 
     private fun listCmd(ctr: Int, cursor: Long): ByteArray =
@@ -698,8 +805,8 @@ class CameraSession(
         sendDuml(0x02, 0x0c, hex("01010001"), receiverType = 0x01, receiverId = 0)     // enter playback
         for (b in 0 until 2) { recvAll(250); sendAck() }
         val blob = java.io.ByteArrayOutputStream()
-        sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, sdCursor), receiverType = 0x01, receiverId = 0)
-        collectPage(blob, internalCursor, batches = 14, sdHold = holds(SD_STORE), internalHold = holds(INTERNAL_STORE))
+        collectPage(blob, StoreQuery(SD_QUERY_CTR, sdCursor), StoreQuery(INTERNAL_QUERY_CTR, internalCursor),
+            batches = 14, firstHold = holds(SD_STORE), secondHold = holds(INTERNAL_STORE))
         val page = collectStores(blob.toByteArray())
         // A store that went unanswered keeps the page open for another pull. Twice in a row and it is
         // given up on, so a store that will never answer cannot keep the spinner armed for ever.
@@ -1115,16 +1222,25 @@ class CameraSession(
      * `dumlSeq` with no lock, so sending playback frames from any other thread would interleave the
      * sequence numbers and get subsequent commands rejected as out-of-window.
      */
-    private fun enterPlaybackConfirmed(attempts: Int = 3): Boolean {
+    private fun enterPlaybackConfirmed(mode: OffloadStartup = OffloadStartup.STANDARD, attempts: Int = 3): Boolean {
+        val controlFirst = mode == OffloadStartup.FAST_CONTROL_FIRST
         // Ask the camera before telling it anything. Playback is camera-wide and outlives our session,
         // so after a re-registration it is usually still in it — and on a body that refuses 0x02/0x0c
         // this saves three pointless refusals. Costs one drain when the mode really is off.
-        parseStatus(recvAll(120))
+        if (mode.fast) {
+            parseStatus(tx.recvUntil(120) { packet ->
+                scanFrames(packet).any { (set, id, p) -> set == 0x02 && id == 0x80 && p.size >= 13 }
+            })
+            sendAck()
+        } else {
+            parseStatus(recvAll(120))
+        }
         if (playbackReported == true) {
             playbackHeld = true
             log("datalink: playback mode already held (camera says so)")
             return true
         }
+        if (controlFirst && enterPlaybackViaControl(mode.fast)) return true
         repeat(attempts) { n ->
             sendDuml(0x02, 0x0C, hex("01010001"), receiverType = 0x01, receiverId = 0)
             val deadline = System.nanoTime() + 900_000_000L
@@ -1145,15 +1261,15 @@ class CameraSession(
                     if (status != 0x00) {
                         // A refusal is definitive. Re-sending a command the body does not implement
                         // costs a second an attempt and cannot start working, so switch route now.
-                        log("datalink: playback refused (0x%02x) — trying 0x01/0x01".format(status))
-                        return enterPlaybackViaControl()
+                        log("datalink: playback refused (0x%02x)".format(status))
+                        return !controlFirst && enterPlaybackViaControl(mode.fast)
                     }
                 }
                 sendAck()
             }
         }
         // 0x02/0x0c did not move the camera. Try the other route before giving up.
-        if (enterPlaybackViaControl()) return true
+        if (!controlFirst && enterPlaybackViaControl(mode.fast)) return true
         // Not fatal — the browse still works, but the camera stays in capture (gimbal unfolded, and it
         // can still be recording), so say so rather than pretend we hold it.
         log("datalink: playback mode NOT confirmed after $attempts attempts — camera may still be in capture")
@@ -1176,8 +1292,8 @@ class CameraSession(
      * No exit counterpart: the capture never left playback, so there is nothing to replay for it.
      * Teardown still sends `0x02/0x0c 01010000`, which a Pocket 3 ignores as harmlessly as the enter.
      */
-    private fun enterPlaybackViaControl(): Boolean {
-        log("datalink: 0x02/0x0C did not move the camera — trying 0x01/0x01 (the Pocket 3 route)")
+    private fun enterPlaybackViaControl(fast: Boolean): Boolean {
+        log("datalink: trying playback via 0x01/0x01")
         val prelude = hex("0300000000040000000701")
         val enter = hex("0000000000040000000401")
         val deadline = System.nanoTime() + 2_500_000_000L
@@ -1188,8 +1304,9 @@ class CameraSession(
             sendDuml(0x01, 0x01, if (sent < 6) prelude else enter,
                 receiverType = 0x01, receiverId = 0, cmdType = 0)
             sent++
-            val got = recvAll(50)
+            val got = if (fast) tx.recvUntil(50) { false } else recvAll(50)
             parseStatus(got)
+            if (fast) sendAck()
             if (playbackReported == true) {
                 playbackHeld = true
                 log("datalink: playback mode held via 0x01/0x01 (after $sent frames)")
@@ -1680,7 +1797,7 @@ class CameraSession(
      * we decode it. Walks the whole blob (not per-datagram) so a frame split across two UDP packets is
      * still reassembled.
      */
-    private fun manifestBytes(raw: ByteArray, requestCtr: Int? = null): ByteArray {
+    private fun manifestBytes(raw: ByteArray, requestCtr: Int? = null, from: Int = 0): ByteArray {
         // The file list streams back as DUML data frames (cmd 0x00/0x27) whose payload is
         //   [10-byte sub-header][chunk]:  4A 01 .. .. <seq:u16le @6> 00 00, then the chunk bytes.
         // byte1==0x01 marks a data chunk; the control frames (4A 04.. start / 4A 03.. end) are 10
@@ -1690,7 +1807,7 @@ class CameraSession(
         // (e.g. "DCIM/DJI_" + "J….001/…") and silently drops from the grid. Concatenate in arrival
         // order (not seq-sorted): on multi-page lists the seq counter restarts per page.
         val out = java.io.ByteArrayOutputStream()
-        var i = 0
+        var i = from
         while (i + 13 <= raw.size) {
             if ((raw[i].toInt() and 0xFF) != 0x55) { i++; continue }
             val len = ((raw[i + 1].toInt() and 0xFF) or ((raw[i + 2].toInt() and 0xFF) shl 8)) and 0x3FF
@@ -1706,15 +1823,10 @@ class CameraSession(
             val plStart = i + 11; val plLen = len - 13
             // Sub-header byte 4 echoes the counter from the request that asked for this chunk (our
             // requests put it at the same offset). That is what lets one blob be split back into the
-            // per-store answers it actually contains — see [collectStores]. A minimal frame sitting at
-            // the very end of the blob can end before this sub-header offset (seen on the Action 5 Pro:
-            // length=16018, index=16018), so guard the read — the loop only promises i+13 bytes. Such
-            // a frame is far too small to be a 0x27 chunk anyway (the plLen > 10 check below rejects
-            // it), so the guard changes nothing for frames we keep; it only stops the out-of-bounds read.
-            val ctrOk = requestCtr == null ||
-                (plStart + 4 < raw.size && (raw[plStart + 4].toInt() and 0xFF) == requestCtr)
-            if (cmdSet == 0x00 && cmdId == 0x27 && ctrOk &&
-                plLen > 10 && (raw[plStart].toInt() and 0xFF) == 0x4A && (raw[plStart + 1].toInt() and 0xFF) == 0x01
+            // per-store answers it actually contains — see [collectStores].
+            if (cmdSet == 0x00 && cmdId == 0x27 && plLen > 10 &&
+                (requestCtr == null || (raw[plStart + 4].toInt() and 0xFF) == requestCtr) &&
+                (raw[plStart].toInt() and 0xFF) == 0x4A && (raw[plStart + 1].toInt() and 0xFF) == 0x01
             ) out.write(raw, plStart + 10, plLen - 10) // drop the 10-byte sub-header, keep the chunk
             i += len
         }
@@ -1882,13 +1994,10 @@ class CameraSession(
     }
 
     /**
-     * [raw] without the data-chunk frames of counter [ctr] that arrived before [before] — the answer
-     * [retryUnusableStores] just replaced. The replacement appends to the same blob, so without this
-     * the reassembled slice would open with the damaged answer's bytes and the retry's clean manifest
-     * after it: decodable (records are read by structure), but its u32 header would still be garbage.
-     * Start/end control frames are kept — they carry no manifest bytes.
+     * Discard only data chunks preceding each counter's retry. All offsets refer to the original
+     * buffer, so filtering both stores in one pass keeps the second retry's boundary intact.
      */
-    internal fun stripDamagedChunks(raw: ByteArray, ctr: Int, before: Int): ByteArray {
+    internal fun stripDamagedChunks(raw: ByteArray, retryOffsets: Map<Int, Int>): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         var i = 0
         while (i + 13 <= raw.size) {
@@ -1898,10 +2007,11 @@ class CameraSession(
             val plStart = i + 11
             val drop = len - 13 >= 10 && (raw[i + 9].toInt() and 0xFF) == 0x00 && (raw[i + 10].toInt() and 0xFF) == 0x27 &&
                 (raw[plStart].toInt() and 0xFF) == 0x4A && (raw[plStart + 1].toInt() and 0xFF) == 0x01 &&
-                (raw[plStart + 4].toInt() and 0xFF) == ctr && i < before
+                i < (retryOffsets[raw[plStart + 4].toInt() and 0xFF] ?: 0)
             if (!drop) out.write(raw, i, len)
             i += len
         }
+        out.write(raw, i, raw.size - i)
         return out.toByteArray()
     }
 
@@ -2683,7 +2793,7 @@ class CameraSession(
      * IANA tz id ASCII (e.g. `Europe/Madrid`). Fire-and-forget on connect so recorded file timestamps
      * match the phone. Best-effort — a failure never blocks the media list.
      */
-    private fun syncTime() {
+    private fun syncTime(fast: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         val tz = java.util.TimeZone.getDefault()
         val nowSec = nowMs / 1000L
@@ -2696,8 +2806,8 @@ class CameraSession(
         b.write(tzId.size); b.write(tzId)
         // Receiver 0x28 = (id 1 << 5) | type 0x08 — the system/RTC subsystem (same one 0x00/0x99
         // subscribes to). Mimo addresses SetTime here; the file/media receiver (0x01) silently drops it.
-        sendDuml(0x00, 0x6a, b.toByteArray(), receiverType = 0x08, receiverId = 1)
-        recvAll(300); sendAck()
+        val seq = sendDuml(0x00, 0x6a, b.toByteArray(), receiverType = 0x08, receiverId = 1)
+        waitForStartupReply(300, 0x00, 0x6a, 0x28, seq, fast)
         log("datalink: time synced (UTC offset ${offMin}min), unix $nowSec")
     }
 

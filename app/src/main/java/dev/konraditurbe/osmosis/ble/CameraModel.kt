@@ -1,5 +1,6 @@
 package dev.konraditurbe.osmosis.ble
 
+import dev.konraditurbe.osmosis.camera.OffloadStartup
 import dev.konraditurbe.osmosis.net.DatalinkProfile
 
 /** A product's capabilities and the preferred connection for the detected brand. */
@@ -18,6 +19,7 @@ data class CameraModel(
     val djiStreamType: Int = DJI_TYPE_NONE,
     /** Only devices supported by the DJI GPS controller protocol have an R-SDK id. */
     val rsdkDeviceId: Int? = null,
+    val startup: OffloadStartup = OffloadStartup.STANDARD,
 ) {
     val gpsSync: Boolean get() = rsdkDeviceId != null
     val isDrone: Boolean get() = datalink.isDrone
@@ -40,6 +42,7 @@ data class CameraModel(
             val alias: String? = null,
             xtraName: String? = null,
             xtraVerified: Boolean = false,
+            xtraStartup: OffloadStartup = OffloadStartup.STANDARD,
         ) {
             val xtraAlias = xtraName?.let(::normalize)
             val xtra = if (dji.isDrone) null else dji.copy(
@@ -47,6 +50,7 @@ data class CameraModel(
                 datalink = DatalinkProfile.XTRA_CAMERA,
                 verified = xtraVerified,
                 rsdkDeviceId = null,
+                startup = xtraStartup,
             )
         }
 
@@ -64,6 +68,7 @@ data class CameraModel(
                 CameraModel("Osmo Action 5 Pro", verified = true, livestream = true,
                     djiStreamType = DJI_TYPE_ACTION5_PRO, rsdkDeviceId = 0xFF44),
                 "action5", xtraName = "Edge Pro", xtraVerified = true,
+                xtraStartup = OffloadStartup.FAST_CONTROL_FIRST,
             ),
             0x0017 to Product(CameraModel("Osmo 360", wpa3 = true, rsdkDeviceId = 0xFF66), "360"),
             0x0018 to Product(
@@ -71,7 +76,8 @@ data class CameraModel(
                 "action6",
             ),
             ID_OSMO_NANO to Product(
-                CameraModel("Osmo Nano", verified = true, powerTelemetry = true),
+                CameraModel("Osmo Nano", verified = true, powerTelemetry = true,
+                    startup = OffloadStartup.FAST_INTERNAL_FIRST),
                 "nano", xtraName = "Atto",
             ),
             0x0020 to Product(

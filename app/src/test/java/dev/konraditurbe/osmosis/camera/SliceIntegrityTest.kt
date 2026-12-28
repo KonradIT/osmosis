@@ -1,5 +1,6 @@
 package dev.konraditurbe.osmosis.camera
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -132,6 +133,7 @@ class SliceIntegrityTest {
             s.lastSliceForTest(INTERNAL)!!.corrupt)
         assertEquals(45, files.size)
 
+        assertFalse("a lost head cannot complete early", s.hasCompleteList(mutated, ctr = 2))
         val damaged = s.collectStoresForTest(mutated)
         val info = s.lastSliceForTest(INTERNAL)!!
         assertTrue("head loss must be flagged corrupt: $info", info.corrupt)
@@ -143,10 +145,30 @@ class SliceIntegrityTest {
         val clean = raw("nano_45.bin")
         val mutated = dropFrameAt(clean, nthDataFrameAt(clean, ctr = 2, n = 8))
         val s = session()
+        assertFalse("the last chunk alone cannot close a gap", s.hasCompleteList(mutated, ctr = 2))
         s.collectStoresForTest(mutated)
         val info = s.lastSliceForTest(INTERNAL)!!
         assertTrue("a mid-stream gap must be flagged corrupt: $info", info.corrupt)
         assertTrue("defect must name the gap: ${info.seqDefect}", info.seqDefect!!.contains("gap"))
+    }
+
+    @Test fun `an intact manifest with a damaged frame checksum cannot complete early`() {
+        val raw = raw("nano_45.bin")
+        val at = nthDataFrameAt(raw, ctr = 2, n = 8)
+        val len = (raw[at + 1].toInt() and 0xff) or ((raw[at + 2].toInt() and 3) shl 8)
+        val crc = at + len - 1
+        raw[crc] = (raw[crc].toInt() xor 1).toByte()
+        assertFalse(session().hasCompleteList(raw, ctr = 2))
+    }
+
+    @Test fun `both stores can replace damaged answers without shifting either retry boundary`() {
+        val bad = dataFrame(1, 3) + dataFrame(2, 5)
+        val sd = dataFrame(1, 0)
+        val internal = dataFrame(2, 0)
+        val tail = byteArrayOf(1, 2, 3)
+        val blob = bad + sd + internal + tail
+        val offsets = mapOf(1 to bad.size, 2 to bad.size + sd.size)
+        assertArrayEquals(sd + internal + tail, session().stripDamagedChunks(blob, offsets))
     }
 
     @Test fun `stripping the damaged answer leaves the retry's bytes alone`() {
@@ -155,7 +177,7 @@ class SliceIntegrityTest {
         val other = dataFrame(2, 0, bodySize = 30)        // the other store's chunk — must survive
         val retry = dataFrame(1, 0, bodySize = 30)        // the retry's own chunk — must survive
         val blob = bad + other + retry
-        val stripped = s.stripDamagedChunks(blob, ctr = 1, before = bad.size)
+        val stripped = s.stripDamagedChunks(blob, mapOf(1 to bad.size))
         assertNull("the stripped slice must be clean", s.seqDamage(stripped, ctr = 1))
         assertEquals("only the damaged chunk goes", blob.size - bad.size, stripped.size)
         // The surviving ctr2 chunk and the retry chunk are still there, in order.

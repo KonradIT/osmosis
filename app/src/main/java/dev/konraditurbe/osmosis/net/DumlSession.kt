@@ -100,16 +100,20 @@ abstract class DumlSession(
      * a previous connection, and in every session where it appeared it answered not one command: the
      * 2026-12-19 Action 5 Pro reconnect sat on such a session for ~21 s of unanswered queries before
      * the recovery gate re-handshook, and only then listed — ~38 s for what a clean connect does in
-     * ~10. The signature is knowable at the handshake reply — its bytes 8-9 carry the peer's sequence
-     * position, learned inside [DumlTransport.handshake]'s recv — so detect it before the drain and
-     * re-handshake on a fresh socket instead of registering onto the dead one. The camera clears the
+     * ~10. Check the channel both before and after the drain. A nine-byte handshake reply has
+     * no channel, so we may only learn it from the first status packet. The camera clears the
      * stale state on a timeline of its own (one log shows it gone ~25 s after the mismatch), so the
      * backoff grows; a mismatched attempt is cheap, recognised before the 2 s drain, ~0.4 s. Drones
      * never mismatch ([sequenceSpaceMismatched] excludes them). If the peer is still stale after the
      * last attempt, continue on it as before — the flag and the recovery gate in
      * `CameraSession.fetchFileList` remain the backstop.
      */
-    protected fun openDatalink(ip: String, onFirstPackets: ((List<ByteArray>) -> Unit)? = null): Boolean {
+    protected fun openDatalink(
+        ip: String,
+        fast: Boolean = false,
+        onStage: ((String) -> Unit)? = null,
+        onFirstPackets: ((List<ByteArray>) -> Unit)? = null,
+    ): Boolean {
         handshakeOk = false
         sequenceSpaceMismatch = false
         tx.open(ip)
@@ -127,11 +131,13 @@ abstract class DumlSession(
 
         var attempt = 0
         while (true) {
-            val reply = tx.handshake(handshakeFrame())
+            onStage?.invoke("udp_handshake_started")
+            val reply = tx.handshake(handshakeFrame(), immediate = fast)
             if (reply == null) { log("datalink: handshake FAILED on udp/$port"); tx.close(); return false }
             onHandshakeReply(reply)
             handshakeOk = true
             log("datalink: handshake OK on udp/$port")
+            onStage?.invoke("udp_handshake_ok")
             onFetchProgress?.invoke(8)
 
             // Early peek: the handshake reply already taught us the peer's channel. A mismatch here
@@ -142,10 +148,11 @@ abstract class DumlSession(
             }
 
             // Drain heartbeats, learn the peer's channel, set our seq start.
-            repeat(5) { batch ->
-                val got = recvAll(400)
+            for (batch in 0 until 5) {
+                val got = if (fast) tx.recvUntil(400, tx::isPeerStatus) else recvAll(400)
                 if (batch == 0) onFirstPackets?.invoke(got)
                 sendAck()
+                if (fast && got.lastOrNull()?.let(tx::isPeerStatus) == true) break
             }
             tx.syncSeqToPeerChannel()
             onFetchProgress?.invoke(16)
@@ -165,6 +172,7 @@ abstract class DumlSession(
                     "it may be holding a session from a previous connection (still stale after " +
                     "$attempt re-handshakes — the recovery gate is the backstop)")
             }
+            onStage?.invoke("udp_channel_ready")
             registeredAtMs = System.currentTimeMillis()
             return true
         }
@@ -186,7 +194,7 @@ abstract class DumlSession(
     /**
      * Has the peer declined the sequence base we proposed?
      *
-     * Every packet carries the sender's sequence position at bytes 8-9, and [DumlTransport.open] seeds
+     * During setup the peer reports its channel at bytes 8-9, and [DumlTransport.open] seeds
      * `camChannel` with our own freshly-randomised base — so after draining, the two are equal exactly
      * when the peer echoed our proposal, and differ when it is counting from somewhere of its own.
      *
@@ -203,7 +211,7 @@ abstract class DumlSession(
      *
      * Drones are excluded: they bind a fixed local port and the comparison has never been checked there.
      */
-    protected fun sequenceSpaceMismatched(): Boolean = !profile.isDrone && tx.cameraChannel != tx.baseSeq
+    private fun sequenceSpaceMismatched(): Boolean = !profile.isDrone && tx.cameraChannel != tx.baseSeq
 
     /** Hook for a subclass to inspect the handshake reply (the drone logs it). */
     protected open fun onHandshakeReply(reply: ByteArray) = Unit

@@ -2,10 +2,14 @@ package dev.konraditurbe.osmosis.net
 
 import dev.konraditurbe.osmosis.duml.DjiMessage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 
 /**
  * The datalink's wire framing.
@@ -45,6 +49,56 @@ class DumlTransportTest {
         val w0 = (h[0].toInt() and 0xFF) or ((h[1].toInt() and 0xFF) shl 8)
         assertEquals(48, w0 and 0x3FFF)
         assertTrue("bit 15 is always set", (w0 and 0x8000) != 0)
+    }
+
+    @Test
+    fun `early handshake checks session length and checksum`() {
+        val accepted = DumlTransport.hex("09804b900000005201")
+        assertTrue(DumlTransport.matchesSessionHeader(accepted, 0x904b, 0))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted, 0x904c, 0))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted, 0x904b, 1))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted.copyOf(8), 0x904b, 0))
+        assertFalse(DumlTransport.matchesSessionHeader(accepted.copyOf().also { it[7] = 0 }, 0x904b, 0))
+    }
+
+    @Test
+    fun `early receive ignores stale packets before updating the channel and a new socket resets the SYN sequence`() {
+        val address = InetAddress.getByName("127.0.0.1")
+        DatagramSocket(0, address).use { peer ->
+            val tx = DumlTransport({}, peer.localPort)
+            try {
+                tx.open(address.hostAddress!!)
+                fun send(data: ByteArray) = peer.send(DatagramPacket(data, data.size, address, tx.localPort))
+                val old = DumlTransport.udpHeader(1, 26, tx.sessionId xor 1, 0) +
+                    ByteArray(26).apply { this[0] = 1 }
+                send(old)
+                send(DumlTransport.udpHeader(0, 1, tx.sessionId, 0) + byteArrayOf(1))
+                val received = tx.recvUntil(1000) { it[6].toInt() == 0 }
+                assertEquals(1, received.size)
+                assertEquals(tx.baseSeq, tx.cameraChannel)
+                tx.syncSeqToPeerChannel()
+                assertTrue(tx.seq != 0)
+                tx.close()
+                tx.open(address.hostAddress!!)
+                assertEquals(0, tx.seq)
+            } finally {
+                tx.close()
+            }
+        }
+    }
+
+    @Test
+    fun `startup ACK matches the command endpoint and sequence`() {
+        val type = 0x8800c0
+        val seq = 0xeebb
+        val accepted = DjiMessage(0x0228, seq, type, byteArrayOf(0x18)).encode()
+        fun matches(raw: ByteArray) = DumlTransport.hasResponse(raw, 0, 0x88, 0x28, seq)
+        assertTrue(matches(accepted))
+        assertFalse(matches(DjiMessage(0x0228, seq - 1, type, byteArrayOf(0x18)).encode()))
+        assertFalse(matches(DjiMessage(0x0203, seq, type, byteArrayOf(0x18)).encode()))
+        assertFalse(matches(DjiMessage(0x0228, seq, 0x880040, byteArrayOf(0x18)).encode()))
+        assertFalse(matches(DjiMessage(0x0228, seq, type, byteArrayOf()).encode()))
+        assertFalse(matches(accepted.copyOf().also { it[11] = 0 }))
     }
 
     // ---- routing header ----------------------------------------------------------------------------
