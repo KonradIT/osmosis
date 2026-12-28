@@ -1,0 +1,5 @@
+- Osmo Action 6 on firmware 01.06.01.37 is recognized again. It changed a BLE advert byte, which sent it down the drone flow and froze the camera (#61)
+- Faster connecting: the gallery opens in ~15 s instead of ~24 s on an Osmo Nano, ~8 s instead of ~19 s on an Xtra Edge Pro
+- Fixes empty or partial lists after reconnecting, thanks to @MrYogurt (#64)
+- Unrecognized cameras get a warning instead of a guess
+- Xtra Muse verified on hardware
